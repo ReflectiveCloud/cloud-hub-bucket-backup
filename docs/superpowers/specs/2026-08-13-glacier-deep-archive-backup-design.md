@@ -74,9 +74,9 @@ exist. Verification must be built independently. See
 ### 2.2 The credentials are temporary, so the job cannot be scheduled
 
 The credentials 2i2c provides are temporary STS credentials (`ASIA` prefix, with
-a session token). Maximum lifetime is 12 hours for an assumed role, 36 hours for
-`GetSessionToken`. The exact issuance mechanism and lifetime are unknown and
-will be measured on first use.
+a session token). The source infrastructure repository sets
+`max_session_duration : 43200` on the `prod` role, so the ceiling is **12
+hours**.
 
 An EventBridge-triggered workflow has nothing to authenticate with. The run is
 therefore **human-initiated**: a person obtains fresh credentials, injects them,
@@ -132,6 +132,37 @@ shortened or removed by anyone, including the root user — so the retention cap
 [Section 4.3](#43-bucket-policy-denies) is still the only real protection against
 setting it wrong.
 
+### 2.6 A read grant is closed operationally, not merely politically
+
+The source buckets are Terraform-managed in the `ReflectiveCloud/infrastructure`
+repository. Three properties of that code close the grant path:
+
+1. `aws_s3_bucket_policy.user_bucket_access` owns the **entire** bucket policy,
+   and the code carries an explicit warning that multiple definitions "end up
+   replacing each other without terraform indicating there is trouble." A
+   statement added by console or CLI would be **silently erased** by the next
+   apply, and the backup would begin failing with no visible cause. This is the
+   most dangerous available shortcut and must not be taken.
+2. AWS state lives in 2i2c's GCS bucket
+   (`two-eye-two-see-org-terraform-state`), and `terraform/aws/backends/` does
+   not exist — so no community can self-apply AWS changes. Community-hosted
+   state is documented and real, but implemented only for GCP.
+3. Any durable grant is therefore a pull request to 2i2c's infrastructure,
+   reviewed and applied by them.
+
+That path was **considered and declined** for this build. It would have restored
+S3 Batch Operations, removed every third-party credential, and made the workflow
+schedulable — eliminating the largest risk in
+[Section 14](#14-risks). It is recorded here so the trade-off stays visible if
+the recurring cost of per-run credential handoffs later outweighs the
+convenience of asking nothing.
+
+> Unrelated bug observed while reading that code, worth reporting upstream: in
+> `terraform/aws`, `bucket_readonly_access` is declared in `variables.tf`,
+> documented, and set by `projects/opensci.tfvars`, but `buckets.tf` never reads
+> it — only `bucket_admin_access`. The GCP equivalent is wired up. On AWS the
+> option silently does nothing.
+
 ---
 
 ## 3. The 2i2c interface
@@ -152,8 +183,10 @@ and are never persisted to the repository or to OpenTofu state.
 
 ## 4. Archive bucket
 
-A single dedicated bucket in the Reflective backup account, in the same region
-as the source buckets.
+A single dedicated bucket in the Reflective backup account, in **us-west-2** —
+the source buckets' region, confirmed from the source infrastructure repository.
+Same-region copies incur no data transfer charges, and this also co-locates the
+archive with the rest of the backup account's storage.
 
 | Setting | Value | Rationale |
 | --- | --- | --- |
@@ -256,21 +289,26 @@ private subnet, reaching S3 through an **S3 Gateway VPC Endpoint**.
 > endpoint it is $0. This is the highest-consequence single resource in the
 > build and must be asserted by a test, not assumed.
 
-### 6.1 Server-side or streaming, decided at run time
+### 6.1 Streaming, not server-side copy
 
-rclone performs a server-side copy when source and destination are on the same
-remote, and streams through the host when they are on different remotes. Whether
-2i2c's credentials can write into the archive bucket is unresolved (their
-identity policy must permit `s3:PutObject` on our bucket; a read-only policy
-will not). So the run generates its rclone config from a probe:
+rclone is configured with **two remotes**: 2i2c's credentials for reading the
+source, and the instance role for writing the archive. Bytes are streamed
+through the runner.
 
-| Probe result | Config | Behavior | Throughput requirement |
-| --- | --- | --- | --- |
-| Their creds can write to archive | One remote, their creds | Server-side copy, bytes never leave S3 | None |
-| They cannot | Two remotes: theirs for read, instance role for write | Stream through the instance | ~9.6 Gbps for 51 TB in 12h |
+A server-side copy would be preferable — no bandwidth requirement at all — but
+it is not available. A server-side `CopyObject` must be issued by a single
+principal holding read on the source and write on the destination. The source
+infrastructure grants bucket access **purely through bucket policies**; the role
+behind 2i2c's credentials carries no attached S3 identity policy. Cross-account
+writes require an identity-policy allow in the caller's account, so no bucket
+policy we write on the archive side can enable it. This is settled from the
+source Terraform, not inferred from a probe.
 
-Same instance, same IAM, same orchestration — only the generated config differs.
-The probe is a single small test object during Preflight.
+Consequence for sizing: the runner must sustain roughly **9.6 Gbps** to move
+51 TB inside a 12-hour credential window. Provision network bandwidth
+accordingly and treat throughput as a first-class requirement, not an emergent
+property. If a run cannot sustain it, resumability
+([Section 5.2](#52-retry-rule)) is what makes a multi-window run safe.
 
 ### 6.2 Flags
 
@@ -353,7 +391,7 @@ A Step Functions state machine, started manually through a thin CLI wrapper.
 
 | State | Action | On failure |
 | --- | --- | --- |
-| Preflight | Validate credentials, confirm both source buckets are readable, resolve source region and encryption, probe server-side-copy capability, confirm target prefix is absent or resumable | Abort before any write |
+| Preflight | Validate credentials, confirm both source buckets are readable, assert S3 traffic egresses via the Gateway Endpoint and not a NAT Gateway, confirm the target prefix is absent or resumable, record source object count and bytes | Abort before any write |
 | Copy | SSM against the EC2 runner, polled to completion | Alarm; snapshot left resumable |
 | Verify | Count and byte comparison per bucket | Alarm; no lock, no cleanup |
 | Lock | S3 Batch Operations `PutObjectRetention`, 180-day compliance | Alarm; objects remain unlocked and alarm 3 fires |
@@ -401,7 +439,7 @@ Semi-annual cadence, both buckets, published US-region pricing.
 | --- | --- | --- |
 | Archive storage | ~51 TB × $0.00099/GB-month | ~$50/mo · **$600/yr** |
 | Copy requests | ~26k Deep Archive PUTs + multipart parts, twice yearly | ~$3/yr |
-| Runner compute | One high-network instance, a few hours, twice yearly | ~$20–50/yr |
+| Runner compute | One high-bandwidth instance sustaining ~9.6 Gbps for up to 12 h, twice yearly | ~$20–50/yr |
 | Snapshot overlap | Two snapshots coexisting during verification and deferred cleanup | ~$25/yr |
 | **Steady state** | | **≈$680/yr** |
 
@@ -416,17 +454,23 @@ is roughly $3,700 and is not part of any routine procedure.
 
 ---
 
-## 13. Open items, resolved by first-run probe
+## 13. Open items
 
-None of these change the architecture; each is a value or a config branch.
+Four of the five original unknowns were settled by reading the source
+infrastructure repository, which is stronger evidence than a one-off API probe.
 
-| Item | Effect | Default until measured |
+| Item | Resolution | Evidence |
 | --- | --- | --- |
-| Source bucket region | Archive region; the $0-transfer assumption depends on matching it | Assume `us-west-2` (6 of 7 buckets in the backup account are there) |
-| Source encryption | Whether `kms:Decrypt` on a 2i2c CMK must be requested | Assume SSE-S3, no grant needed |
-| Object count, bytes, size distribution | Verification thresholds and real cost | Use plan-document figures, flagged as unreconciled |
-| Whether 2i2c creds can `PutObject` to the archive | One-remote server-side copy vs two-remote streaming | Assume streaming; size the runner for ~9.6 Gbps |
-| Credential session lifetime | Whether one window covers a full run | Assume 12 hours; require resumability regardless |
+| Source bucket region | **us-west-2** | `terraform/aws/projects/reflective.tfvars` |
+| Source encryption | **SSE-S3**; no `kms:Decrypt` grant needed, as no `server_side_encryption_configuration` resource exists | `terraform/aws/buckets.tf` |
+| Credential session lifetime | **12 hours** (`max_session_duration : 43200` on the `prod` role) | `terraform/aws/projects/reflective.tfvars` |
+| Can 2i2c creds write to the archive? | **No.** Bucket access is granted purely by bucket policy; the role holds no S3 identity policy, so cross-account writes cannot be authorized. Streaming is confirmed as the only copy mode. | `terraform/aws/irsa.tf` |
+
+One item remains, and it is a measurement rather than a decision:
+
+| Item | Effect | Handling |
+| --- | --- | --- |
+| Object count, total bytes, size distribution | Verification thresholds and the real cost figures | Recorded during Preflight of the first run and written into `_manifest.json`; the cost table in [Section 12](#12-cost) is to be re-derived from it |
 
 ---
 
@@ -434,7 +478,9 @@ None of these change the architecture; each is a value or a config branch.
 
 | Risk | Mitigation |
 | --- | --- |
-| Nobody runs the backup | Reminder 30 days ahead; zero-snapshot alarm; 6-month cadence gives repeated chances |
+| Nobody runs the backup | Reminder 30 days ahead; zero-snapshot alarm; 6-month cadence gives repeated chances. This is the largest residual risk and is accepted deliberately — see [Section 2.6](#26-a-read-grant-is-closed-operationally-not-merely-politically) |
+| 2i2c is slow to issue credentials | Each run requires a round trip to another organization. Request credentials when the 30-day reminder fires, not on the due date |
+| Runner cannot sustain ~9.6 Gbps | Resumability into the same prefix makes a multi-window run safe; measure actual throughput on the first run and resize before relying on a single window |
 | Point-in-time gaps between runs | Inherent to snapshotting; halved relative to annual cadence |
 | Credentials expire mid-copy | Resumability into the same prefix; rerun after refresh |
 | Semi-annual leaves ~2 days margin on the 180-day minimums | Conditional cleanup defers rather than failing or incurring early-deletion charges |
