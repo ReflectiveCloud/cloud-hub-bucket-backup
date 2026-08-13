@@ -20,7 +20,16 @@ FORBIDDEN_RESOURCES = [
 SECRET_PATTERNS = {
     "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),
     "aws_secret_access_key_assignment": re.compile(
-        r"aws_secret_access_key\s*[=:]\s*[\"'][A-Za-z0-9/+=]{40}[\"']"
+        # Case-insensitive so the uppercase env-var convention
+        # (AWS_SECRET_ACCESS_KEY=..., as seen in .env files, shell exports,
+        # and CI YAML) is caught, not just the lowercase Terraform-style
+        # attribute name. Quotes are optional so the unquoted ini form from
+        # a pasted ~/.aws/credentials block is caught too. The value class
+        # and length are left as-is: widen the key-name match, not the
+        # value shape, or "any 40-char string near this key" starts
+        # matching things that were never secrets.
+        r"aws_secret_access_key\s*[=:]\s*[\"']?[A-Za-z0-9/+=]{40}[\"']?",
+        re.IGNORECASE,
     ),
     "slack_webhook": re.compile(r"https://hooks\.slack\.com/services/\S+"),
     "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
@@ -103,6 +112,53 @@ def test_tfvars_are_gitignored():
     tracked = {p.name for p in tracked_files()}
     leaked = {n for n in tracked if n.endswith(".tfvars") or n.endswith(".tfvars.json")}
     assert not leaked, f"tfvars files must never be tracked: {sorted(leaked)}"
+
+
+def _fake_secret_value():
+    """A 40-char value shaped like an AWS secret access key.
+
+    Assembled from fragments at runtime, mirroring the planted-probe
+    convention used to verify the access-key-id pattern, so that no
+    full-length secret-shaped literal ever sits in this file's source text.
+    """
+    parts = ("zZ9kLmQ2rT6vXsA1EXAMPLE", "b3PqYw9Nz2FhK4Rjc")
+    value = "".join(parts)
+    assert len(value) == 40  # guards the fixture itself, not the detector
+    return value
+
+
+def test_secret_pattern_catches_uppercase_env_style_assignment():
+    """AWS_SECRET_ACCESS_KEY=... as found in .env files, shell exports, and
+    CI YAML must be caught, not just the lowercase attribute spelling."""
+    pattern = SECRET_PATTERNS["aws_secret_access_key_assignment"]
+    text = f"AWS_SECRET_ACCESS_KEY={_fake_secret_value()}\n"
+    assert pattern.search(text), "uppercase env-var form must be detected"
+
+
+def test_secret_pattern_catches_unquoted_ini_style_assignment():
+    """The unquoted `key = value` form found in a pasted
+    ~/.aws/credentials block must be caught, not just the quoted
+    Terraform-attribute form."""
+    pattern = SECRET_PATTERNS["aws_secret_access_key_assignment"]
+    text = f"aws_secret_access_key = {_fake_secret_value()}\n"
+    assert pattern.search(text), "unquoted ini-style form must be detected"
+
+
+def test_secret_pattern_still_catches_quoted_lowercase_assignment():
+    """Regression: the original quoted Terraform-attribute shape this
+    pattern was built for must still match."""
+    pattern = SECRET_PATTERNS["aws_secret_access_key_assignment"]
+    text = f'aws_secret_access_key = "{_fake_secret_value()}"\n'
+    assert pattern.search(text)
+
+
+def test_secret_pattern_does_not_match_unrelated_key_with_40_char_value():
+    """Near-miss: a 40-char value of the same shape, assigned to an
+    unrelated key, must NOT match. The pattern has to anchor on the key
+    name -- it can't just be flagging any 40-character token."""
+    pattern = SECRET_PATTERNS["aws_secret_access_key_assignment"]
+    text = f"some_other_totally_unrelated_key = {_fake_secret_value()}\n"
+    assert not pattern.search(text)
 
 
 def test_every_module_has_credential_free_tests():
