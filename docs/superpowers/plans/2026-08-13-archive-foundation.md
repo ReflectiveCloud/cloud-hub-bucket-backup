@@ -4,9 +4,9 @@
 
 **Goal:** Build and apply a provably-correct, immutable S3 Glacier Deep Archive destination in the Reflective backup account, with CI, secret scanning, and credential-free tests, so that a later pipeline has somewhere safe to write snapshots.
 
-**Architecture:** OpenTofu modules under `modules/`, composed by a root module in `envs/prod/`. A one-time `bootstrap/` root module creates the GitHub OIDC provider and two scoped CI roles so that CI never needs a static key. Every module is tested with `tofu test` using `mock_provider "aws" {}`, which means the entire suite runs with **zero AWS credentials** — verified working on OpenTofu 1.11.4. A pytest suite enforces repo-wide safety invariants (no secrets, no account IDs, no forbidden resources) that HCL tests cannot express.
+**Architecture:** OpenTofu modules under `modules/`, composed by a root module in `envs/prod/`. A one-time `bootstrap/` root module creates the GitHub OIDC provider and two scoped CI roles so that CI never needs a static key. Every module is tested with `tofu test` against a real AWS provider whose credential validation is skipped, so the entire suite runs with **zero AWS credentials** while still computing policy documents for real — verified on OpenTofu 1.11.4 with an empty `HOME` and no `AWS_*` variables. A pytest suite enforces repo-wide safety invariants (no secrets, no account IDs, no forbidden resources) that HCL tests cannot express.
 
-**Tech Stack:** OpenTofu 1.11.4, AWS provider `~> 5.90`, `tofu test` with `mock_provider`, pytest 9.x, pre-commit 4.x (gitleaks, tflint, trivy as managed hook repos — none need local installation).
+**Tech Stack:** OpenTofu 1.11.4, AWS provider `~> 5.90`, `tofu test` with a credential-skipping provider, pytest 9.x, pre-commit 4.x (gitleaks, tflint, trivy as managed hook repos — none need local installation).
 
 **Source spec:** [`docs/superpowers/specs/2026-08-13-glacier-deep-archive-backup-design.md`](../specs/2026-08-13-glacier-deep-archive-backup-design.md)
 
@@ -26,7 +26,10 @@ Every task's requirements implicitly include this section.
 - **Encryption:** SSE-S3 (`AES256`) with `bucket_key_enabled = true`. Not KMS — see spec §4.
 - **No lifecycle expiration rules on snapshot prefixes, ever.** They cannot reclaim storage in an Object Lock bucket and would silently accrue delete markers while billing continues (spec §2.3).
 - **State backend:** bucket `reflective-opentofu-state`, region `us-west-2`, key `cloud-hub-bucket-backup/<component>.tfstate`, `use_lockfile = true` (no DynamoDB table exists or is needed).
-- **Every module must pass `tofu test` with no AWS credentials present.** Use `mock_provider "aws" {}` in every `.tftest.hcl` file.
+- **Every module must pass `tofu test` with no AWS credentials present.** Each `.tftest.hcl` declares a real `provider "aws"` with static dummy keys and `skip_credentials_validation`, `skip_requesting_account_id` and `skip_metadata_api_check` all `true`. **Do not use `mock_provider`** — it fakes data-source outputs, so a policy document's `json` comes back as a random string and every policy assertion fails.
+- **Policy documents must derive ARNs from names, never from resource attributes.** `"arn:aws:s3:::${var.bucket_name}"` is known at plan time; `aws_s3_bucket.x.arn` is not, and one unknown value renders the entire policy JSON unknown and unassertable.
+- **Assert on policy structure, not substrings.** Use `jsondecode()` and check the operator and value together (`s.Condition.StringEquals["...:sub"] == "..."`). A `can(regex("StringEquals", ...))` check passes even when the operator is attached to the wrong key.
+- Each test file repeats the provider block verbatim. `tofu test` has no include mechanism for provider configuration, so this duplication is unavoidable and is not a review finding.
 - **OpenTofu binary is `tofu`, not `terraform`.** `terraform` is not installed on the target machine.
 
 ---
@@ -89,6 +92,8 @@ about the *source text* of the repo rather than a planned resource graph.
 import re
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -187,17 +192,33 @@ def test_tfvars_are_gitignored():
 
 
 def test_every_module_has_credential_free_tests():
-    """Every module must ship .tftest.hcl files that mock the AWS provider."""
-    modules = [p for p in (REPO / "modules").glob("*") if p.is_dir()]
-    assert modules, "no modules found; expected at least one"
+    """Every module must ship .tftest.hcl files that need no AWS credentials.
+
+    Two patterns qualify. A real provider with skip_credentials_validation is
+    what this project uses, because it computes policy documents for real
+    while never contacting AWS. mock_provider also needs no credentials, but
+    it fakes data-source outputs and so cannot support policy assertions.
+    """
+    modules_dir = REPO / "modules"
+    if not modules_dir.exists():
+        pytest.skip("no modules yet; the first arrives in a later task")
+
+    modules = [p for p in modules_dir.glob("*") if p.is_dir()]
+    assert modules, "modules/ exists but contains no module directories"
+
     for module in modules:
         tests = list(module.glob("tests/*.tftest.hcl"))
         assert tests, f"{module.name} has no .tftest.hcl tests"
         for test in tests:
             body = test.read_text(encoding="utf-8")
-            assert 'mock_provider "aws"' in body, (
-                f"{test.relative_to(REPO)} must use mock_provider so tests need "
-                "no AWS credentials"
+            credential_free = (
+                "skip_credentials_validation = true" in body
+                or 'mock_provider "aws"' in body
+            )
+            assert credential_free, (
+                f"{test.relative_to(REPO)} must configure a provider with "
+                "skip_credentials_validation, or use mock_provider, so the "
+                "suite never needs AWS credentials"
             )
 ```
 
@@ -207,7 +228,9 @@ def test_every_module_has_credential_free_tests():
 python3 -m pytest tests/test_repo_safety.py -v
 ```
 
-Expected: `test_every_module_has_credential_free_tests` FAILS with `no modules found; expected at least one`, because `modules/` does not exist yet. The other four tests PASS on the current empty repo — that is correct, they are regression guards, not drivers.
+Expected: 4 passed, 1 skipped. `test_every_module_has_credential_free_tests` SKIPS because `modules/` does not exist yet; it activates in Task 3 when the first module lands. The other four PASS on the current repo — correct, since they are regression guards rather than drivers.
+
+The suite must be green (skips included) at every commit. A knowingly-red test in the tree trains everyone to ignore red.
 
 - [ ] **Step 3: Prove the secret scanner actually catches something**
 
@@ -301,7 +324,7 @@ git commit -m "test: add repo safety harness and pre-commit secret scanning
 Enforces the invariants that make a public infrastructure repo safe:
 no credentials, no bare account IDs, no resource types that would write
 a secret into OpenTofu state, and no tracked tfvars. Also requires every
-module to ship mock_provider tests so CI never needs AWS credentials.
+module to ship credential-free tests so CI never needs AWS credentials.
 
 The secret-detection pattern was verified by planting a fake AWS key and
 confirming the test fails, then removing it."
@@ -328,44 +351,76 @@ The single most security-sensitive task in this plan. A wildcard in an OIDC trus
 Create `bootstrap/tests/oidc.tftest.hcl`:
 
 ```hcl
-mock_provider "aws" {}
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
 
 variables {
   github_repository = "ReflectiveCloud/cloud-hub-bucket-backup"
+  account_id        = "123456789012"
   aws_region        = "us-west-2"
 }
 
 run "trust_policies_are_exact_match_and_wildcard_free" {
   command = plan
 
-  # The apply role may only be assumed from the protected `prod` environment.
+  # Structural assertions rather than substring checks. A regex for
+  # "StringEquals" passes even when the operator is bound to the wrong key;
+  # reading the decoded document proves the subject itself is pinned.
   assert {
-    condition = can(regex(
-      "repo:ReflectiveCloud/cloud-hub-bucket-backup:environment:prod",
-      data.aws_iam_policy_document.ci_apply_assume.json
-    ))
-    error_message = "apply role must be scoped to the prod environment subject"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+    ][0] == "repo:ReflectiveCloud/cloud-hub-bucket-backup:environment:prod"
+    error_message = "apply role subject must be exactly the prod environment of this repo"
   }
 
-  # A wildcard anywhere in either subject condition is a fork-takeover hole.
   assert {
-    condition     = !can(regex("repo:[^\"]*\\*", data.aws_iam_policy_document.ci_apply_assume.json))
-    error_message = "apply trust policy must not contain a wildcard in the repo subject"
-  }
-  assert {
-    condition     = !can(regex("repo:[^\"]*\\*", data.aws_iam_policy_document.ci_plan_assume.json))
-    error_message = "plan trust policy must not contain a wildcard in the repo subject"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+    ][0] == "repo:ReflectiveCloud/cloud-hub-bucket-backup:pull_request"
+    error_message = "plan role subject must be exactly the pull_request context of this repo"
   }
 
-  # StringLike on `sub` permits wildcards; StringEquals does not.
+  # On a public repo a wildcard in the subject is a fork-takeover hole.
   assert {
-    condition     = !can(regex("StringLike", data.aws_iam_policy_document.ci_apply_assume.json))
-    error_message = "apply trust policy must use StringEquals, never StringLike, on sub"
+    condition = !can(regex("\\*", [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+    ][0]))
+    error_message = "apply role subject must contain no wildcard"
   }
 
-  # Audience must be pinned, or tokens minted for other audiences are accepted.
+  # StringLike permits wildcards; its presence is itself the defect.
   assert {
-    condition     = can(regex("sts\\.amazonaws\\.com", data.aws_iam_policy_document.ci_apply_assume.json))
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_assume.json).Statement :
+      !can(s.Condition.StringLike)
+    ])
+    error_message = "apply trust policy must use StringEquals, never StringLike"
+  }
+
+  # Without a pinned audience, tokens minted for other audiences are accepted.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:aud"]
+    ][0] == "sts.amazonaws.com"
     error_message = "trust policy must pin the sts.amazonaws.com audience"
   }
 }
@@ -403,6 +458,21 @@ variable "github_repository" {
   }
 }
 
+variable "account_id" {
+  type        = string
+  description = <<-EOT
+    Backup account ID. Used to construct the OIDC provider ARN as a string
+    rather than referencing the resource attribute, because a resource ARN is
+    unknown at plan time and one unknown value renders the whole trust policy
+    JSON unassertable.
+  EOT
+
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.account_id))
+    error_message = "account_id must be a 12-digit AWS account ID."
+  }
+}
+
 variable "aws_region" {
   type        = string
   description = "Region for the provider. All resources here are global IAM, but the provider requires it."
@@ -430,6 +500,13 @@ provider "aws" {
 # AWS validates GitHub's OIDC certificate against its trusted root CA store,
 # so these thumbprints are accepted but not security-critical. The API still
 # requires the field to be populated.
+locals {
+  # Constructed, not referenced. aws_iam_openid_connect_provider.github.arn is
+  # unknown until apply, and any unknown value inside a policy document makes
+  # the rendered JSON unknown, which makes it untestable at plan time.
+  oidc_provider_arn = "arn:aws:iam::${var.account_id}:oidc-provider/token.actions.githubusercontent.com"
+}
+
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
@@ -448,7 +525,7 @@ data "aws_iam_policy_document" "ci_plan_assume" {
 
     principals {
       type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
+      identifiers = [local.oidc_provider_arn]
     }
 
     condition {
@@ -470,6 +547,10 @@ resource "aws_iam_role" "ci_plan" {
   name               = "cloud-hub-backup-ci-plan"
   description        = "Read-only role for pull-request tofu plan runs"
   assume_role_policy = data.aws_iam_policy_document.ci_plan_assume.json
+
+  # The trust policy names the provider by constructed ARN, so the dependency
+  # must be declared explicitly.
+  depends_on = [aws_iam_openid_connect_provider.github]
 }
 
 resource "aws_iam_role_policy_attachment" "ci_plan_readonly" {
@@ -503,7 +584,7 @@ data "aws_iam_policy_document" "ci_apply_assume" {
 
     principals {
       type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
+      identifiers = [local.oidc_provider_arn]
     }
 
     condition {
@@ -525,6 +606,8 @@ resource "aws_iam_role" "ci_apply" {
   name               = "cloud-hub-backup-ci-apply"
   description        = "Applies cloud-hub-bucket-backup infrastructure from the prod environment"
   assume_role_policy = data.aws_iam_policy_document.ci_apply_assume.json
+
+  depends_on = [aws_iam_openid_connect_provider.github]
 }
 
 # Scoped rather than AdministratorAccess: this role manages S3, IAM for the
@@ -612,7 +695,7 @@ Temporarily break the trust policy to confirm the test is not vacuous:
 cd bootstrap && sed -i.bak 's|repo:${var.github_repository}:environment:prod|repo:*:environment:prod|' main.tf && tofu test; mv main.tf.bak main.tf
 ```
 
-Expected: FAIL on `apply trust policy must not contain a wildcard in the repo subject`. Then confirm restoration:
+Expected: FAIL on **two** assertions — `apply role subject must be exactly the prod environment of this repo` and `apply role subject must contain no wildcard`. Verified: injecting this wildcard does fail both. Then confirm restoration:
 
 ```bash
 cd bootstrap && tofu test
@@ -662,7 +745,23 @@ Note the deliberate use of `source_bucket_name` rather than a source bucket ARN:
 Create `modules/log-bucket/tests/log_bucket.tftest.hcl`:
 
 ```hcl
-mock_provider "aws" {}
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
 
 variables {
   bucket_name        = "example-archive-logs"
@@ -706,18 +805,28 @@ run "logging_service_grant_is_scoped" {
   command = plan
 
   assert {
-    condition     = can(regex("logging\\.s3\\.amazonaws\\.com", data.aws_iam_policy_document.logs.json))
-    error_message = "policy must grant the S3 logging service principal"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.logs.json).Statement :
+      s.Principal.Service if s.Sid == "AllowS3LogDelivery"
+    ][0] == "logging.s3.amazonaws.com"
+    error_message = "policy must grant exactly the S3 logging service principal"
   }
 
-  # Without SourceAccount, any account's bucket could write logs here.
+  # Without SourceAccount, another account's bucket of the same name could
+  # deliver logs here. Both conditions are load-bearing.
   assert {
-    condition     = can(regex("aws:SourceAccount", data.aws_iam_policy_document.logs.json))
-    error_message = "logging grant must be scoped by aws:SourceAccount"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.logs.json).Statement :
+      s.Condition.StringEquals["aws:SourceAccount"] if s.Sid == "AllowS3LogDelivery"
+    ][0] == "123456789012"
+    error_message = "logging grant must be scoped to this account by aws:SourceAccount"
   }
   assert {
-    condition     = can(regex("aws:SourceArn", data.aws_iam_policy_document.logs.json))
-    error_message = "logging grant must be scoped by aws:SourceArn"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.logs.json).Statement :
+      s.Condition.ArnLike["aws:SourceArn"] if s.Sid == "AllowS3LogDelivery"
+    ][0] == "arn:aws:s3:::example-archive"
+    error_message = "logging grant must be scoped to the source bucket by aws:SourceArn"
   }
 }
 
@@ -842,7 +951,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "logs" {
 }
 
 locals {
-  log_prefix        = "archive-access-logs/"
+  log_prefix = "archive-access-logs/"
+
+  # Both ARNs are constructed from names so the rendered policy JSON is fully
+  # known at plan time and therefore assertable. Referencing
+  # aws_s3_bucket.logs.arn would make the whole document unknown.
+  log_bucket_arn    = "arn:aws:s3:::${var.bucket_name}"
   source_bucket_arn = "arn:aws:s3:::${var.source_bucket_name}"
 }
 ```
@@ -861,7 +975,7 @@ data "aws_iam_policy_document" "logs" {
     }
 
     actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.logs.arn}/${local.log_prefix}*"]
+    resources = ["${local.log_bucket_arn}/${local.log_prefix}*"]
 
     # Both conditions are required: SourceArn alone would let another
     # account's bucket of the same name deliver logs here.
@@ -888,7 +1002,7 @@ data "aws_iam_policy_document" "logs" {
     }
 
     actions   = ["s3:*"]
-    resources = [aws_s3_bucket.logs.arn, "${aws_s3_bucket.logs.arn}/*"]
+    resources = [local.log_bucket_arn, "${local.log_bucket_arn}/*"]
 
     condition {
       test     = "Bool"
@@ -939,7 +1053,7 @@ Expected: `Success! 4 passed, 0 failed.`
 python3 -m pytest tests/ -v
 ```
 
-Expected: all pass, including `test_every_module_has_credential_free_tests`, which now finds `modules/log-bucket` and confirms it uses `mock_provider`.
+Expected: all pass, including `test_every_module_has_credential_free_tests`, which now finds `modules/log-bucket` and confirms its tests are credential-free.
 
 - [ ] **Step 6: Commit**
 
@@ -979,7 +1093,23 @@ The irreversible task. Object Lock in `COMPLIANCE` mode cannot be disabled, and 
 Create `modules/archive-bucket/tests/bucket.tftest.hcl`:
 
 ```hcl
-mock_provider "aws" {}
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
 
 variables {
   bucket_name      = "example-cloud-hub-archive"
@@ -1221,6 +1351,11 @@ resource "aws_s3_bucket_logging" "archive" {
 
 locals {
   snapshot_prefix = "snapshots/"
+
+  # Constructed from the name rather than read from the resource, so the
+  # bucket policy in policy.tf renders to fully-known JSON at plan time and
+  # its deny statements can be asserted without applying anything.
+  bucket_arn = "arn:aws:s3:::${var.bucket_name}"
 }
 ```
 
@@ -1307,7 +1442,23 @@ Three denies, each tested independently so a regression in one cannot hide behin
 Create `modules/archive-bucket/tests/policy.tftest.hcl`:
 
 ```hcl
-mock_provider "aws" {}
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
 
 variables {
   bucket_name      = "example-cloud-hub-archive"
@@ -1316,44 +1467,72 @@ variables {
   cleanup_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-cleanup"
 }
 
-run "retention_cap_denies_excessive_retention" {
+run "exactly_three_denies_with_expected_sids" {
   command = plan
 
   assert {
-    condition     = can(regex("s3:object-lock-remaining-retention-days", data.aws_iam_policy_document.archive.json))
-    error_message = "policy must cap Object Lock retention"
+    condition = length([
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement : s
+      if s.Effect == "Deny"
+    ]) == 3
+    error_message = "expected exactly three deny statements and no more"
   }
 
   assert {
-    condition     = can(regex("NumericGreaterThan", data.aws_iam_policy_document.archive.json))
-    error_message = "the retention cap must use NumericGreaterThan"
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement : s.Sid
+    ]) == toset([
+      "DenyExcessiveRetention",
+      "DenyDeleteExceptCleanupRole",
+      "DenyInsecureTransport",
+    ])
+    error_message = "deny statement SIDs do not match the three expected"
+  }
+}
+
+run "retention_cap_is_exactly_the_configured_ceiling" {
+  command = plan
+
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Condition.NumericGreaterThan["s3:object-lock-remaining-retention-days"]
+      if s.Sid == "DenyExcessiveRetention"
+    ][0] == "200"
+    error_message = "retention cap must be exactly max_retention_days"
   }
 
-  # The cap must be the configured ceiling, not something larger.
+  # A single-action statement renders Action as a string, not a list.
   assert {
-    condition     = can(regex("\"200\"", data.aws_iam_policy_document.archive.json))
-    error_message = "retention cap must be the configured max_retention_days"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Action if s.Sid == "DenyExcessiveRetention"
+    ][0] == "s3:PutObjectRetention"
+    error_message = "the retention cap must deny s3:PutObjectRetention"
   }
 }
 
 run "deletes_denied_except_cleanup_role" {
   command = plan
 
+  # Two actions, so Action renders as a list here.
   assert {
-    condition     = can(regex("s3:DeleteObjectVersion", data.aws_iam_policy_document.archive.json))
-    error_message = "policy must deny version deletion"
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Action if s.Sid == "DenyDeleteExceptCleanupRole"
+    ][0]) == toset(["s3:DeleteObject", "s3:DeleteObjectVersion"])
+    error_message = "both delete actions must be denied"
   }
 
   # ArnNotEquals on aws:PrincipalArn, rather than NotPrincipal, which is
   # notoriously easy to get wrong.
   assert {
-    condition     = can(regex("ArnNotEquals", data.aws_iam_policy_document.archive.json))
-    error_message = "delete denial must exempt the cleanup role via ArnNotEquals on aws:PrincipalArn"
-  }
-
-  assert {
-    condition     = can(regex("cloud-hub-backup-cleanup", data.aws_iam_policy_document.archive.json))
-    error_message = "the cleanup role must be the exempted principal"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Condition.ArnNotEquals["aws:PrincipalArn"]
+      if s.Sid == "DenyDeleteExceptCleanupRole"
+    ][0] == "arn:aws:iam::123456789012:role/cloud-hub-backup-cleanup"
+    error_message = "the cleanup role must be the only exempted principal"
   }
 }
 
@@ -1361,19 +1540,12 @@ run "insecure_transport_denied" {
   command = plan
 
   assert {
-    condition     = can(regex("aws:SecureTransport", data.aws_iam_policy_document.archive.json))
-    error_message = "policy must deny non-TLS access"
-  }
-}
-
-run "policy_waits_for_public_access_block" {
-  command = plan
-
-  # Applying a bucket policy before the PAB exists can transiently expose
-  # the bucket, and S3 may reject the policy outright.
-  assert {
-    condition     = aws_s3_bucket_policy.archive.bucket == aws_s3_bucket.archive.id
-    error_message = "the bucket policy must attach to the archive bucket"
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      tostring(s.Condition.Bool["aws:SecureTransport"])
+      if s.Sid == "DenyInsecureTransport"
+    ][0] == "false"
+    error_message = "non-TLS access must be denied"
   }
 }
 ```
@@ -1406,7 +1578,7 @@ data "aws_iam_policy_document" "archive" {
     }
 
     actions   = ["s3:PutObjectRetention"]
-    resources = ["${aws_s3_bucket.archive.arn}/*"]
+    resources = ["${local.bucket_arn}/*"]
 
     condition {
       test     = "NumericGreaterThan"
@@ -1432,7 +1604,7 @@ data "aws_iam_policy_document" "archive" {
       "s3:DeleteObjectVersion",
     ]
 
-    resources = ["${aws_s3_bucket.archive.arn}/*"]
+    resources = ["${local.bucket_arn}/*"]
 
     condition {
       test     = "ArnNotEquals"
@@ -1451,7 +1623,7 @@ data "aws_iam_policy_document" "archive" {
     }
 
     actions   = ["s3:*"]
-    resources = [aws_s3_bucket.archive.arn, "${aws_s3_bucket.archive.arn}/*"]
+    resources = [local.bucket_arn, "${local.bucket_arn}/*"]
 
     condition {
       test     = "Bool"
@@ -1517,7 +1689,23 @@ Creates the Secrets Manager secret **without ever creating a version**, so no cr
 Create `modules/archive-bucket/tests/secrets.tftest.hcl`:
 
 ```hcl
-mock_provider "aws" {}
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
 
 variables {
   bucket_name      = "example-cloud-hub-archive"
@@ -1665,7 +1853,23 @@ An empty archive is the failure that matters most, and S3's daily storage metric
 Create `modules/observability/tests/alarms.tftest.hcl`:
 
 ```hcl
-mock_provider "aws" {}
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
 
 variables {
   archive_bucket_id = "example-cloud-hub-archive"
@@ -2094,7 +2298,7 @@ slack_channel_id   = ""
 tofu fmt -recursive -check && python3 -m pytest tests/ -v
 ```
 
-Expected: formatting clean; all pytest tests pass, including that both modules ship `mock_provider` tests.
+Expected: formatting clean; all pytest tests pass, including that every module ships credential-free tests.
 
 ```bash
 cd envs/prod && tofu init && tofu validate
@@ -2138,7 +2342,7 @@ Creates the GitHub OIDC provider and the two CI roles.
 ```bash
 cd bootstrap
 tofu init
-tofu apply -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup'
+tofu apply -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup' -var 'account_id=<your-12-digit-account-id>'
 ```
 
 Record the two role ARNs from the output.
@@ -2174,13 +2378,34 @@ Confirm the SNS subscription email that AWS sends, or no alarms will reach
 you.
 ```
 
-- [ ] **Step 4: Apply**
+- [ ] **Step 4: STOP — hand back to the human partner**
+
+**Do not run `tofu apply`.** Steps 4 through 6 are deliberately withheld from
+autonomous execution. Applying this module creates a COMPLIANCE-mode Object
+Lock bucket, which no principal — including the account root — can ever
+un-lock, and it requires `account_id` and `alert_email` values that only the
+operator holds.
+
+Report DONE after Step 3. The remaining steps below are the operator's
+procedure, retained here so the plan stays the single record of what must
+happen.
+
+**Operator steps, run interactively:**
+
+```bash
+cd envs/prod && cp terraform.tfvars.example terraform.tfvars   # then edit
+tofu init && tofu plan
+```
+
+Read the plan output in full, then apply:
 
 ```bash
 cd envs/prod && tofu apply
 ```
 
-Expected: log bucket, archive bucket, secret container, SNS topic and alarm created. Review the plan carefully before confirming — **Object Lock cannot be disabled afterward.**
+Expected: log bucket, archive bucket, secret container, SNS topic and alarm created. **Object Lock cannot be disabled afterward**, so review before confirming.
+
+Prerequisite: `reflective-opentofu-state` must have versioning enabled first (see `docs/bootstrap.md` step 1).
 
 - [ ] **Step 5: Verify the live bucket, not the plan**
 
@@ -2279,8 +2504,8 @@ permissions:
   contents: read
 
 jobs:
-  # No AWS credentials at all. Every test uses mock_provider, so this job
-  # runs on fork pull requests safely.
+  # No AWS credentials at all. Every test skips provider credential
+  # validation, so this job runs on fork pull requests safely.
   test:
     runs-on: ubuntu-latest
     steps:
@@ -2435,23 +2660,26 @@ for f in ['.github/workflows/ci.yml', '.github/workflows/apply.yml']:
 
 Expected: both parse, all pytest tests pass, formatting clean.
 
-- [ ] **Step 5: Commit and push to exercise CI**
+- [ ] **Step 5: Commit — do not push**
 
 ```bash
 git add .github/workflows/
 git commit -m "ci: add credential-free test workflow and gated apply
 
 The test and scan jobs use no AWS credentials, because every tofu test
-uses mock_provider. That makes them safe to run on fork pull requests.
+skips provider credential validation. That makes them safe to run on
+fork pull requests.
 
 The credentialed plan job is explicitly skipped for forks. Apply is
 manual-dispatch only and runs in the prod environment, which is what the
 apply role's trust policy requires, so GitHub's required-reviewer gate is
 the actual control rather than a convention."
-git push -u origin design/glacier-deep-archive-backup
 ```
 
-Expected: on GitHub, `test` and `scan` pass. `plan` runs only for same-repo pull requests.
+**Do not push.** Nothing reaches GitHub until the operator has reviewed the
+branch and pushes it themselves. The workflows are still written, parsed and
+asserted locally by Step 4 — only the push is withheld, so CI's first real run
+happens under the operator's eye rather than as a side effect of this plan.
 
 ---
 
@@ -2488,7 +2716,10 @@ Four steps deliberately provoke a failure to prove a guard is not vacuous, and e
 
 | Assumption | Result |
 | --- | --- |
-| `tofu test` runs with `mock_provider "aws" {}` and no credentials | Confirmed — passes with a deliberately invalid `AWS_PROFILE` |
+| `mock_provider` is usable for policy assertions | **Refuted.** It fakes data-source outputs — `json` came back as `"rFE6Ce1A"`. Plan corrected to a real provider with credential validation skipped. |
+| A real provider computes `aws_iam_policy_document` with no credentials | Confirmed — passes with empty `HOME` and no `AWS_*` variables |
+| Policy JSON is assertable when ARNs derive from names | Confirmed. **Refuted** for resource-attribute ARNs: `aws_s3_bucket.x.arn` is unknown at plan time, rendering the whole document unknown. |
+| Structural `jsondecode` assertions on condition operators work at plan time | Confirmed |
 | `count = 0` on `aws_s3_bucket_object_lock_configuration` and `aws_s3_bucket_lifecycle_configuration` passes `tofu validate` | Confirmed — `rule` is not required at static validation |
 | `length(resource.name) == 0` is assertable in a `tofu test` run block | Confirmed |
 | `aws_chatbot_slack_channel_configuration` exists under `~> 5.90` | Confirmed on resolved provider 5.100.0 |
