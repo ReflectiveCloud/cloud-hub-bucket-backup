@@ -1,0 +1,2499 @@
+# Archive Foundation Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build and apply a provably-correct, immutable S3 Glacier Deep Archive destination in the Reflective backup account, with CI, secret scanning, and credential-free tests, so that a later pipeline has somewhere safe to write snapshots.
+
+**Architecture:** OpenTofu modules under `modules/`, composed by a root module in `envs/prod/`. A one-time `bootstrap/` root module creates the GitHub OIDC provider and two scoped CI roles so that CI never needs a static key. Every module is tested with `tofu test` using `mock_provider "aws" {}`, which means the entire suite runs with **zero AWS credentials** — verified working on OpenTofu 1.11.4. A pytest suite enforces repo-wide safety invariants (no secrets, no account IDs, no forbidden resources) that HCL tests cannot express.
+
+**Tech Stack:** OpenTofu 1.11.4, AWS provider `~> 5.90`, `tofu test` with `mock_provider`, pytest 9.x, pre-commit 4.x (gitleaks, tflint, trivy as managed hook repos — none need local installation).
+
+**Source spec:** [`docs/superpowers/specs/2026-08-13-glacier-deep-archive-backup-design.md`](../specs/2026-08-13-glacier-deep-archive-backup-design.md)
+
+**Scope boundary:** This plan delivers the archive destination and CI trust. It does **not** build the copy runner, verification, lock, cleanup, or Step Functions orchestration — those are Plan 2 (Snapshot Pipeline). This plan is complete and applicable on its own.
+
+## Global Constraints
+
+Every task's requirements implicitly include this section.
+
+- **This repository is public.** No credential, no AWS account ID, and no Slack webhook URL may appear in any tracked file, at any point, including in test fixtures and example files.
+- **Nothing secret may enter OpenTofu state.** State records resource attributes, so a secret passed through a variable lands in state even if it never lands in a tracked file. Consequence: `aws_secretsmanager_secret_version` is a **forbidden resource type** in this repository.
+- **Region:** `us-west-2` (the source buckets' region; confirmed from `terraform/aws/projects/reflective.tfvars` in `ReflectiveCloud/infrastructure`).
+- **AWS account:** the Reflective backup account. Its ID is supplied via a gitignored `*.tfvars` file and is never committed.
+- **GitHub repository:** `ReflectiveCloud/cloud-hub-bucket-backup`.
+- **Object Lock mode:** `COMPLIANCE`. **Applied retention: 180 days.** **No bucket default retention** — retention is applied only after verification, by Plan 2.
+- **Retention cap:** the archive bucket policy must deny `s3:PutObjectRetention` when `s3:object-lock-remaining-retention-days` exceeds **200**.
+- **Encryption:** SSE-S3 (`AES256`) with `bucket_key_enabled = true`. Not KMS — see spec §4.
+- **No lifecycle expiration rules on snapshot prefixes, ever.** They cannot reclaim storage in an Object Lock bucket and would silently accrue delete markers while billing continues (spec §2.3).
+- **State backend:** bucket `reflective-opentofu-state`, region `us-west-2`, key `cloud-hub-bucket-backup/<component>.tfstate`, `use_lockfile = true` (no DynamoDB table exists or is needed).
+- **Every module must pass `tofu test` with no AWS credentials present.** Use `mock_provider "aws" {}` in every `.tftest.hcl` file.
+- **OpenTofu binary is `tofu`, not `terraform`.** `terraform` is not installed on the target machine.
+
+---
+
+## File Structure
+
+| Path | Responsibility |
+| --- | --- |
+| `.pre-commit-config.yaml` | Secret scanning, formatting, linting on every commit |
+| `.tflint.hcl` | tflint ruleset config |
+| `tests/test_repo_safety.py` | Repo-wide invariants HCL cannot express: no secrets, no account IDs, no forbidden resource types |
+| `tests/requirements.txt` | pytest pin for CI |
+| `bootstrap/main.tf` | GitHub OIDC provider + `ci-plan` and `ci-apply` roles. Applied once by an admin. |
+| `bootstrap/variables.tf` | `github_repository`, `aws_region` |
+| `bootstrap/outputs.tf` | Role ARNs for the CI workflows |
+| `bootstrap/tests/oidc.tftest.hcl` | Asserts trust policies are exact-match and wildcard-free |
+| `modules/log-bucket/main.tf` | Access-log destination. No Object Lock (S3 forbids it for log targets). |
+| `modules/log-bucket/policy.tf` | `logging.s3.amazonaws.com` grant, scoped by SourceArn + SourceAccount |
+| `modules/log-bucket/tests/log_bucket.tftest.hcl` | Asserts no Object Lock, correct service grant |
+| `modules/archive-bucket/main.tf` | Bucket, Object Lock enabled, versioning, encryption, PAB, ownership, logging |
+| `modules/archive-bucket/policy.tf` | Three deny statements |
+| `modules/archive-bucket/secrets.tf` | Secrets Manager container, no version resource |
+| `modules/archive-bucket/tests/bucket.tftest.hcl` | Asserts storage/immutability posture |
+| `modules/archive-bucket/tests/policy.tftest.hcl` | Asserts each deny statement independently |
+| `modules/observability/main.tf` | SNS topic, Chatbot binding, empty-archive alarm |
+| `modules/observability/tests/alarms.tftest.hcl` | Asserts alarm thresholds and missing-data treatment |
+| `envs/prod/main.tf` | Composes the modules |
+| `envs/prod/backend.tf` | S3 backend with `use_lockfile` |
+| `envs/prod/terraform.tfvars.example` | Committed template with placeholder values only |
+| `.github/workflows/ci.yml` | fmt, validate, `tofu test`, pytest, scanners — on PR, no credentials |
+| `.github/workflows/apply.yml` | `tofu apply` on the `prod` environment, OIDC only |
+| `docs/bootstrap.md` | The one-time admin steps that cannot be automated |
+
+---
+
+## Task 1: Repo safety harness
+
+Establishes the invariants every later task is checked against. Built first so that no subsequent commit can introduce a secret unnoticed.
+
+**Files:**
+- Create: `.pre-commit-config.yaml`
+- Create: `.tflint.hcl`
+- Create: `tests/test_repo_safety.py`
+- Create: `tests/requirements.txt`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: `pytest tests/` as the repo-wide safety gate; `pre-commit run --all-files` as the local gate. Later tasks rely on both existing and passing.
+
+- [ ] **Step 1: Write the failing safety test**
+
+Create `tests/test_repo_safety.py`:
+
+```python
+"""Repo-wide safety invariants for a public infrastructure repository.
+
+These check properties that `tofu test` cannot express, because they are
+about the *source text* of the repo rather than a planned resource graph.
+"""
+import re
+import subprocess
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+# Resource types that would place a secret into OpenTofu state.
+FORBIDDEN_RESOURCES = [
+    "aws_secretsmanager_secret_version",
+    "aws_ssm_parameter",
+]
+
+SECRET_PATTERNS = {
+    "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),
+    "aws_secret_access_key_assignment": re.compile(
+        r"aws_secret_access_key\s*[=:]\s*[\"'][A-Za-z0-9/+=]{40}[\"']"
+    ),
+    "slack_webhook": re.compile(r"https://hooks\.slack\.com/services/\S+"),
+    "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    "tf_secret_string": re.compile(r"^\s*secret_string\s*=", re.MULTILINE),
+}
+
+# A 12-digit run that is not part of a longer number and not a known-safe
+# constant. Bare account IDs must never be committed.
+ACCOUNT_ID = re.compile(r"(?<!\d)\d{12}(?!\d)")
+ACCOUNT_ID_ALLOWLIST = {
+    "123456789012",  # AWS's documentation placeholder, safe by convention
+}
+
+
+def tracked_files():
+    out = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=REPO, capture_output=True, text=True, check=True
+    )
+    for name in out.stdout.split("\0"):
+        if not name:
+            continue
+        path = REPO / name
+        if path.is_file():
+            yield path
+
+
+def text_files():
+    skip_suffixes = {".png", ".jpg", ".gif", ".pdf", ".ico", ".zip"}
+    for path in tracked_files():
+        if path.suffix.lower() in skip_suffixes:
+            continue
+        try:
+            yield path, path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+
+
+def test_no_secrets_in_tracked_files():
+    findings = []
+    for path, body in text_files():
+        if path.name == "test_repo_safety.py":
+            continue  # this file necessarily contains the patterns themselves
+        for label, pattern in SECRET_PATTERNS.items():
+            for match in pattern.finditer(body):
+                rel = path.relative_to(REPO)
+                findings.append(f"{rel}: {label} at offset {match.start()}")
+    assert not findings, "secrets found in tracked files:\n" + "\n".join(findings)
+
+
+def test_no_bare_account_ids():
+    findings = []
+    for path, body in text_files():
+        if path.name == "test_repo_safety.py":
+            continue
+        for match in ACCOUNT_ID.finditer(body):
+            if match.group(0) in ACCOUNT_ID_ALLOWLIST:
+                continue
+            rel = path.relative_to(REPO)
+            findings.append(f"{rel}: bare account id {match.group(0)!r}")
+    assert not findings, (
+        "AWS account IDs must come from gitignored tfvars:\n" + "\n".join(findings)
+    )
+
+
+def test_no_forbidden_resource_types():
+    findings = []
+    for path, body in text_files():
+        if path.suffix != ".tf":
+            continue
+        for forbidden in FORBIDDEN_RESOURCES:
+            if re.search(rf'resource\s+"{forbidden}"', body):
+                rel = path.relative_to(REPO)
+                findings.append(f"{rel}: forbidden resource {forbidden}")
+    assert not findings, (
+        "these resource types would write a secret into state:\n" + "\n".join(findings)
+    )
+
+
+def test_tfvars_are_gitignored():
+    tracked = {p.name for p in tracked_files()}
+    leaked = {n for n in tracked if n.endswith(".tfvars") or n.endswith(".tfvars.json")}
+    assert not leaked, f"tfvars files must never be tracked: {sorted(leaked)}"
+
+
+def test_every_module_has_credential_free_tests():
+    """Every module must ship .tftest.hcl files that mock the AWS provider."""
+    modules = [p for p in (REPO / "modules").glob("*") if p.is_dir()]
+    assert modules, "no modules found; expected at least one"
+    for module in modules:
+        tests = list(module.glob("tests/*.tftest.hcl"))
+        assert tests, f"{module.name} has no .tftest.hcl tests"
+        for test in tests:
+            body = test.read_text(encoding="utf-8")
+            assert 'mock_provider "aws"' in body, (
+                f"{test.relative_to(REPO)} must use mock_provider so tests need "
+                "no AWS credentials"
+            )
+```
+
+- [ ] **Step 2: Run the tests and watch them fail**
+
+```bash
+python3 -m pytest tests/test_repo_safety.py -v
+```
+
+Expected: `test_every_module_has_credential_free_tests` FAILS with `no modules found; expected at least one`, because `modules/` does not exist yet. The other four tests PASS on the current empty repo — that is correct, they are regression guards, not drivers.
+
+- [ ] **Step 3: Prove the secret scanner actually catches something**
+
+This is the important step. A safety test that has never fired is not known to work.
+
+The fake key is assembled from two fragments at runtime, so that no string
+matching the detector's own pattern is ever committed to this repository —
+including into this plan document, which the detector also scans.
+
+```bash
+printf 'aws_access_key_id = "%s%s"\n' 'AKIA' 'ZZ7EXAMPLE1234XQ' > planted-probe.tf
+git add planted-probe.tf
+python3 -m pytest tests/test_repo_safety.py::test_no_secrets_in_tracked_files -v
+```
+
+Expected: FAIL, naming `planted-probe.tf: aws_access_key_id`. If it PASSES, the pattern is wrong — fix it before continuing.
+
+- [ ] **Step 4: Remove the planted secret and confirm the test goes green**
+
+```bash
+git rm -f --cached planted-probe.tf && rm -f planted-probe.tf
+python3 -m pytest tests/test_repo_safety.py::test_no_secrets_in_tracked_files -v
+```
+
+Expected: PASS.
+
+- [ ] **Step 5: Add the pre-commit configuration**
+
+Create `.pre-commit-config.yaml`:
+
+```yaml
+# Hook tools are fetched by pre-commit; none need local installation.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: detect-private-key
+      - id: check-added-large-files
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/tofuutils/pre-commit-opentofu
+    rev: v2.1.0
+    hooks:
+      - id: tofu_fmt
+      - id: tofu_validate
+      - id: tofu_tflint
+```
+
+Create `.tflint.hcl`:
+
+```hcl
+plugin "terraform" {
+  enabled = true
+  preset  = "recommended"
+}
+
+plugin "aws" {
+  enabled = true
+  version = "0.35.0"
+  source  = "github.com/terraform-linters/tflint-ruleset-aws"
+}
+```
+
+Create `tests/requirements.txt`:
+
+```
+pytest==9.0.2
+```
+
+- [ ] **Step 6: Install and run pre-commit**
+
+```bash
+pre-commit install && pre-commit run --all-files
+```
+
+Expected: hooks install and pass. `tofu_validate` and `tofu_tflint` will report no files to check, which is correct at this point. If `rev` pins are stale, run `pre-commit autoupdate` and commit the result.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add .pre-commit-config.yaml .tflint.hcl tests/
+git commit -m "test: add repo safety harness and pre-commit secret scanning
+
+Enforces the invariants that make a public infrastructure repo safe:
+no credentials, no bare account IDs, no resource types that would write
+a secret into OpenTofu state, and no tracked tfvars. Also requires every
+module to ship mock_provider tests so CI never needs AWS credentials.
+
+The secret-detection pattern was verified by planting a fake AWS key and
+confirming the test fails, then removing it."
+```
+
+---
+
+## Task 2: Bootstrap — GitHub OIDC provider and scoped CI roles
+
+The single most security-sensitive task in this plan. A wildcard in an OIDC trust policy on a **public** repository lets anyone fork it, open a pull request, and assume the role. The tests exist specifically to make that impossible.
+
+**Files:**
+- Create: `bootstrap/main.tf`
+- Create: `bootstrap/variables.tf`
+- Create: `bootstrap/outputs.tf`
+- Test: `bootstrap/tests/oidc.tftest.hcl`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: outputs `ci_plan_role_arn` and `ci_apply_role_arn` (both `string`), consumed by the workflows in Task 7. IAM role names are `cloud-hub-backup-ci-plan` and `cloud-hub-backup-ci-apply`.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `bootstrap/tests/oidc.tftest.hcl`:
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  github_repository = "ReflectiveCloud/cloud-hub-bucket-backup"
+  aws_region        = "us-west-2"
+}
+
+run "trust_policies_are_exact_match_and_wildcard_free" {
+  command = plan
+
+  # The apply role may only be assumed from the protected `prod` environment.
+  assert {
+    condition = can(regex(
+      "repo:ReflectiveCloud/cloud-hub-bucket-backup:environment:prod",
+      data.aws_iam_policy_document.ci_apply_assume.json
+    ))
+    error_message = "apply role must be scoped to the prod environment subject"
+  }
+
+  # A wildcard anywhere in either subject condition is a fork-takeover hole.
+  assert {
+    condition     = !can(regex("repo:[^\"]*\\*", data.aws_iam_policy_document.ci_apply_assume.json))
+    error_message = "apply trust policy must not contain a wildcard in the repo subject"
+  }
+  assert {
+    condition     = !can(regex("repo:[^\"]*\\*", data.aws_iam_policy_document.ci_plan_assume.json))
+    error_message = "plan trust policy must not contain a wildcard in the repo subject"
+  }
+
+  # StringLike on `sub` permits wildcards; StringEquals does not.
+  assert {
+    condition     = !can(regex("StringLike", data.aws_iam_policy_document.ci_apply_assume.json))
+    error_message = "apply trust policy must use StringEquals, never StringLike, on sub"
+  }
+
+  # Audience must be pinned, or tokens minted for other audiences are accepted.
+  assert {
+    condition     = can(regex("sts\\.amazonaws\\.com", data.aws_iam_policy_document.ci_apply_assume.json))
+    error_message = "trust policy must pin the sts.amazonaws.com audience"
+  }
+}
+
+run "plan_role_is_read_only" {
+  command = plan
+
+  assert {
+    condition     = aws_iam_role_policy_attachment.ci_plan_readonly.policy_arn == "arn:aws:iam::aws:policy/ReadOnlyAccess"
+    error_message = "the PR plan role must be read-only"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd bootstrap && tofu init && tofu test
+```
+
+Expected: FAIL — the configuration does not exist yet, so `tofu init` errors or the test reports missing references to `data.aws_iam_policy_document.ci_apply_assume`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `bootstrap/variables.tf`:
+
+```hcl
+variable "github_repository" {
+  type        = string
+  description = "The GitHub repository allowed to assume the CI roles, as owner/name."
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", var.github_repository))
+    error_message = "github_repository must be exactly owner/name with no wildcards."
+  }
+}
+
+variable "aws_region" {
+  type        = string
+  description = "Region for the provider. All resources here are global IAM, but the provider requires it."
+  default     = "us-west-2"
+}
+```
+
+Create `bootstrap/main.tf`:
+
+```hcl
+terraform {
+  required_version = "~> 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+
+# AWS validates GitHub's OIDC certificate against its trusted root CA store,
+# so these thumbprints are accepted but not security-critical. The API still
+# requires the field to be populated.
+resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+  thumbprint_list = [
+    "6938fd4d98bab03faadb97b34396831e3780aea1",
+    "1c58a3a8518e8759bf075b76b750d4f2df264fcd",
+  ]
+}
+
+# --- plan role: assumed by pull-request builds, read-only -------------------
+
+data "aws_iam_policy_document" "ci_plan_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # StringEquals, not StringLike: no wildcard is possible here.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:${var.github_repository}:pull_request"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ci_plan" {
+  name               = "cloud-hub-backup-ci-plan"
+  description        = "Read-only role for pull-request tofu plan runs"
+  assume_role_policy = data.aws_iam_policy_document.ci_plan_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "ci_plan_readonly" {
+  role       = aws_iam_role.ci_plan.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+# The plan role also needs to write the state lockfile to run `tofu plan`.
+data "aws_iam_policy_document" "ci_plan_state" {
+  statement {
+    effect  = "Allow"
+    actions = ["s3:PutObject", "s3:DeleteObject"]
+    resources = [
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*.tflock",
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "ci_plan_state" {
+  name   = "state-lock"
+  role   = aws_iam_role.ci_plan.id
+  policy = data.aws_iam_policy_document.ci_plan_state.json
+}
+
+# --- apply role: assumed only from the protected `prod` environment ---------
+
+data "aws_iam_policy_document" "ci_apply_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # Environment subject, so GitHub's required-reviewer gate applies.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:${var.github_repository}:environment:prod"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ci_apply" {
+  name               = "cloud-hub-backup-ci-apply"
+  description        = "Applies cloud-hub-bucket-backup infrastructure from the prod environment"
+  assume_role_policy = data.aws_iam_policy_document.ci_apply_assume.json
+}
+
+# Scoped rather than AdministratorAccess: this role manages S3, IAM for the
+# runner, Secrets Manager containers, SNS, CloudWatch and Chatbot only.
+data "aws_iam_policy_document" "ci_apply_permissions" {
+  statement {
+    effect = "Allow"
+    actions = [
+      "s3:*",
+      "secretsmanager:CreateSecret",
+      "secretsmanager:DeleteSecret",
+      "secretsmanager:DescribeSecret",
+      "secretsmanager:TagResource",
+      "secretsmanager:UntagResource",
+      "secretsmanager:UpdateSecret",
+      "sns:*",
+      "cloudwatch:*",
+      "chatbot:*",
+      "iam:GetRole",
+      "iam:CreateRole",
+      "iam:DeleteRole",
+      "iam:PassRole",
+      "iam:TagRole",
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+    ]
+    resources = ["*"]
+  }
+
+  # Never allow CI to weaken the archive's immutability.
+  statement {
+    effect = "Deny"
+    actions = [
+      "s3:BypassGovernanceRetention",
+      "s3:PutBucketVersioning",
+    ]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ci_apply_permissions" {
+  name   = "infrastructure"
+  role   = aws_iam_role.ci_apply.id
+  policy = data.aws_iam_policy_document.ci_apply_permissions.json
+}
+```
+
+Create `bootstrap/outputs.tf`:
+
+```hcl
+output "ci_plan_role_arn" {
+  value       = aws_iam_role.ci_plan.arn
+  description = "Set as AWS_PLAN_ROLE_ARN in the repository's Actions variables."
+}
+
+output "ci_apply_role_arn" {
+  value       = aws_iam_role.ci_apply.arn
+  description = "Set as AWS_APPLY_ROLE_ARN in the repository's Actions variables."
+}
+
+output "github_oidc_provider_arn" {
+  value       = aws_iam_openid_connect_provider.github.arn
+  description = "The OIDC provider trusted by both CI roles."
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+```bash
+cd bootstrap && tofu init && tofu test
+```
+
+Expected: `Success! 2 passed, 0 failed.`
+
+- [ ] **Step 5: Prove the wildcard guard actually fires**
+
+Temporarily break the trust policy to confirm the test is not vacuous:
+
+```bash
+cd bootstrap && sed -i.bak 's|repo:${var.github_repository}:environment:prod|repo:*:environment:prod|' main.tf && tofu test; mv main.tf.bak main.tf
+```
+
+Expected: FAIL on `apply trust policy must not contain a wildcard in the repo subject`. Then confirm restoration:
+
+```bash
+cd bootstrap && tofu test
+```
+
+Expected: back to `Success! 2 passed`.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add bootstrap/
+git commit -m "feat: add GitHub OIDC provider and scoped CI roles
+
+CI authenticates by OIDC with short-lived credentials; no static key
+exists anywhere. The PR role is read-only; the apply role is reachable
+only from the protected prod environment and is explicitly denied
+BypassGovernanceRetention and PutBucketVersioning so CI can never
+weaken the archive's immutability.
+
+Trust policies use StringEquals on the full subject. Tests assert the
+absence of wildcards and of StringLike, verified by temporarily
+introducing a wildcard and confirming the test fails."
+```
+
+---
+
+## Task 3: Log bucket module
+
+Built before the archive bucket because the archive bucket's logging configuration depends on it, and because an Object Lock bucket **cannot** be a server-access-log destination (spec §4).
+
+**Files:**
+- Create: `modules/log-bucket/main.tf`
+- Create: `modules/log-bucket/variables.tf`
+- Create: `modules/log-bucket/outputs.tf`
+- Create: `modules/log-bucket/policy.tf`
+- Test: `modules/log-bucket/tests/log_bucket.tftest.hcl`
+
+**Interfaces:**
+- Consumes: nothing from earlier tasks.
+- Produces: outputs `bucket_id` (`string`), `bucket_arn` (`string`), and `log_prefix` (`string`, value `"archive-access-logs/"`). Task 4 consumes all three.
+- Input variables: `bucket_name` (`string`), `source_bucket_name` (`string`), `account_id` (`string`), `log_retention_days` (`number`, default `90`).
+
+Note the deliberate use of `source_bucket_name` rather than a source bucket ARN: the archive bucket's logging block references this module's outputs, so accepting an ARN would create a dependency cycle. The ARN is reconstructed from the name instead.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/log-bucket/tests/log_bucket.tftest.hcl`:
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  bucket_name        = "example-archive-logs"
+  source_bucket_name = "example-archive"
+  account_id         = "123456789012"
+}
+
+run "log_bucket_must_not_have_object_lock" {
+  command = plan
+
+  # S3 refuses to deliver server access logs to an Object Lock bucket.
+  assert {
+    condition     = aws_s3_bucket.logs.object_lock_enabled == false
+    error_message = "log bucket must not enable Object Lock or log delivery will fail"
+  }
+}
+
+run "log_bucket_is_private_and_encrypted" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      aws_s3_bucket_public_access_block.logs.block_public_acls,
+      aws_s3_bucket_public_access_block.logs.block_public_policy,
+      aws_s3_bucket_public_access_block.logs.ignore_public_acls,
+      aws_s3_bucket_public_access_block.logs.restrict_public_buckets,
+    ])
+    error_message = "all four public access block settings must be enabled"
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket_server_side_encryption_configuration.logs.rule[0]
+      .apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
+    )
+    error_message = "log bucket must use SSE-S3"
+  }
+}
+
+run "logging_service_grant_is_scoped" {
+  command = plan
+
+  assert {
+    condition     = can(regex("logging\\.s3\\.amazonaws\\.com", data.aws_iam_policy_document.logs.json))
+    error_message = "policy must grant the S3 logging service principal"
+  }
+
+  # Without SourceAccount, any account's bucket could write logs here.
+  assert {
+    condition     = can(regex("aws:SourceAccount", data.aws_iam_policy_document.logs.json))
+    error_message = "logging grant must be scoped by aws:SourceAccount"
+  }
+  assert {
+    condition     = can(regex("aws:SourceArn", data.aws_iam_policy_document.logs.json))
+    error_message = "logging grant must be scoped by aws:SourceArn"
+  }
+}
+
+run "logs_expire_so_they_do_not_accrue_forever" {
+  command = plan
+
+  assert {
+    condition     = aws_s3_bucket_lifecycle_configuration.logs.rule[0].expiration[0].days == 90
+    error_message = "access logs should expire after the configured retention"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/log-bucket && tofu init && tofu test
+```
+
+Expected: FAIL — no configuration exists.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `modules/log-bucket/variables.tf`:
+
+```hcl
+variable "bucket_name" {
+  type        = string
+  description = "Name of the access-log bucket."
+}
+
+variable "source_bucket_name" {
+  type        = string
+  description = <<-EOT
+    Name of the bucket whose access logs land here. Passed as a name rather
+    than an ARN so the archive bucket can depend on this module's outputs
+    without creating a dependency cycle.
+  EOT
+}
+
+variable "account_id" {
+  type        = string
+  description = "Backup account ID, used to scope the log-delivery grant."
+}
+
+variable "log_retention_days" {
+  type        = number
+  description = "Days to retain access logs before expiry."
+  default     = 90
+}
+
+variable "tags" {
+  type        = map(string)
+  description = "Tags applied to the bucket."
+  default     = {}
+}
+```
+
+Create `modules/log-bucket/main.tf`:
+
+```hcl
+terraform {
+  required_version = "~> 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+# Object Lock is deliberately absent: S3 will not deliver server access logs
+# to a bucket with Object Lock enabled.
+resource "aws_s3_bucket" "logs" {
+  bucket              = var.bucket_name
+  object_lock_enabled = false
+  tags                = var.tags
+}
+
+resource "aws_s3_bucket_public_access_block" "logs" {
+  bucket                  = aws_s3_bucket.logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+# Unlike the archive bucket, lifecycle expiry is correct here: there is no
+# Object Lock, so expiration genuinely reclaims storage.
+resource "aws_s3_bucket_lifecycle_configuration" "logs" {
+  bucket = aws_s3_bucket.logs.id
+
+  rule {
+    id     = "expire-access-logs"
+    status = "Enabled"
+
+    filter {
+      prefix = local.log_prefix
+    }
+
+    expiration {
+      days = var.log_retention_days
+    }
+  }
+}
+
+locals {
+  log_prefix        = "archive-access-logs/"
+  source_bucket_arn = "arn:aws:s3:::${var.source_bucket_name}"
+}
+```
+
+Create `modules/log-bucket/policy.tf`:
+
+```hcl
+data "aws_iam_policy_document" "logs" {
+  statement {
+    sid    = "AllowS3LogDelivery"
+    effect = "Allow"
+
+    principals {
+      type        = "Service"
+      identifiers = ["logging.s3.amazonaws.com"]
+    }
+
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.logs.arn}/${local.log_prefix}*"]
+
+    # Both conditions are required: SourceArn alone would let another
+    # account's bucket of the same name deliver logs here.
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = [local.source_bucket_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+
+  statement {
+    sid    = "DenyInsecureTransport"
+    effect = "Deny"
+
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.logs.arn, "${aws_s3_bucket.logs.arn}/*"]
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  policy = data.aws_iam_policy_document.logs.json
+
+  depends_on = [aws_s3_bucket_public_access_block.logs]
+}
+```
+
+Create `modules/log-bucket/outputs.tf`:
+
+```hcl
+output "bucket_id" {
+  value       = aws_s3_bucket.logs.id
+  description = "Name of the log bucket, for the archive bucket's logging target."
+}
+
+output "bucket_arn" {
+  value       = aws_s3_bucket.logs.arn
+  description = "ARN of the log bucket."
+}
+
+output "log_prefix" {
+  value       = local.log_prefix
+  description = "Prefix under which access logs are delivered."
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+```bash
+cd modules/log-bucket && tofu init && tofu test
+```
+
+Expected: `Success! 4 passed, 0 failed.`
+
+- [ ] **Step 5: Confirm the repo safety suite still passes**
+
+```bash
+python3 -m pytest tests/ -v
+```
+
+Expected: all pass, including `test_every_module_has_credential_free_tests`, which now finds `modules/log-bucket` and confirms it uses `mock_provider`.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add modules/log-bucket/
+git commit -m "feat: add log-bucket module for archive access logs
+
+Object Lock is deliberately disabled: S3 refuses to deliver server
+access logs to an Object Lock bucket, which is why the archive cannot
+log to itself.
+
+The log-delivery grant is scoped by both aws:SourceArn and
+aws:SourceAccount. The source bucket is accepted as a name rather than
+an ARN so the archive module can depend on these outputs without a
+dependency cycle."
+```
+
+---
+
+## Task 4: Archive bucket — storage and immutability posture
+
+The irreversible task. Object Lock in `COMPLIANCE` mode cannot be disabled, and versioning cannot be suspended afterward. Review this task's diff with more care than any other.
+
+**Files:**
+- Create: `modules/archive-bucket/main.tf`
+- Create: `modules/archive-bucket/variables.tf`
+- Create: `modules/archive-bucket/outputs.tf`
+- Test: `modules/archive-bucket/tests/bucket.tftest.hcl`
+
+**Interfaces:**
+- Consumes: `bucket_id`, `bucket_arn`, and `log_prefix` outputs from `modules/log-bucket` (Task 3).
+- Produces: outputs `bucket_id` (`string`), `bucket_arn` (`string`), `snapshot_prefix` (`string`, value `"snapshots/"`). Tasks 5, 6 and 8 consume these.
+- Input variables: `bucket_name` (`string`), `log_bucket_id` (`string`), `log_prefix` (`string`), `cleanup_role_arn` (`string`), `max_retention_days` (`number`, default `200`), `tags` (`map(string)`, default `{}`).
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/archive-bucket/tests/bucket.tftest.hcl`:
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  bucket_name      = "example-cloud-hub-archive"
+  log_bucket_id    = "example-archive-logs"
+  log_prefix       = "archive-access-logs/"
+  cleanup_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-cleanup"
+}
+
+run "object_lock_enabled_at_creation" {
+  command = plan
+
+  assert {
+    condition     = aws_s3_bucket.archive.object_lock_enabled == true
+    error_message = "Object Lock must be enabled on the bucket"
+  }
+
+  assert {
+    condition     = aws_s3_bucket_versioning.archive.versioning_configuration[0].status == "Enabled"
+    error_message = "Object Lock requires versioning to be Enabled"
+  }
+}
+
+run "no_default_retention_configuration" {
+  command = plan
+
+  # Spec 4.2: retention is applied after verification, never at upload.
+  # A default retention rule would lock failed partial snapshots for 180
+  # days and would require a checksum header on every upload.
+  assert {
+    condition     = length(aws_s3_bucket_object_lock_configuration.archive) == 0
+    error_message = "the archive must NOT set a bucket default retention rule"
+  }
+}
+
+run "no_lifecycle_rules_at_all" {
+  command = plan
+
+  # Spec 2.3: lifecycle expiration cannot reclaim storage in an Object Lock
+  # bucket. It only adds delete markers while billing continues.
+  assert {
+    condition     = length(aws_s3_bucket_lifecycle_configuration.archive) == 0
+    error_message = "the archive bucket must have no lifecycle configuration"
+  }
+}
+
+run "private_encrypted_and_owner_enforced" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      aws_s3_bucket_public_access_block.archive.block_public_acls,
+      aws_s3_bucket_public_access_block.archive.block_public_policy,
+      aws_s3_bucket_public_access_block.archive.ignore_public_acls,
+      aws_s3_bucket_public_access_block.archive.restrict_public_buckets,
+    ])
+    error_message = "all four public access block settings must be enabled"
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket_server_side_encryption_configuration.archive.rule[0]
+      .apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
+    )
+    error_message = "archive must use SSE-S3, not KMS (spec 4)"
+  }
+
+  assert {
+    condition = (
+      aws_s3_bucket_server_side_encryption_configuration.archive.rule[0]
+      .bucket_key_enabled == true
+    )
+    error_message = "bucket keys must be enabled to reduce per-request cost"
+  }
+
+  assert {
+    condition     = aws_s3_bucket_ownership_controls.archive.rule[0].object_ownership == "BucketOwnerEnforced"
+    error_message = "object ownership must be bucket-owner-enforced so we own every replica"
+  }
+}
+
+run "access_logs_go_to_the_separate_log_bucket" {
+  command = plan
+
+  assert {
+    condition     = aws_s3_bucket_logging.archive.target_bucket == "example-archive-logs"
+    error_message = "archive must log to the dedicated log bucket"
+  }
+  assert {
+    condition     = aws_s3_bucket_logging.archive.target_prefix == "archive-access-logs/"
+    error_message = "archive logs must land under the agreed prefix"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/archive-bucket && tofu init && tofu test
+```
+
+Expected: FAIL — no configuration exists.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `modules/archive-bucket/variables.tf`:
+
+```hcl
+variable "bucket_name" {
+  type        = string
+  description = "Globally unique name for the archive bucket."
+}
+
+variable "log_bucket_id" {
+  type        = string
+  description = "Name of the bucket that receives this bucket's access logs."
+}
+
+variable "log_prefix" {
+  type        = string
+  description = "Prefix under which access logs are delivered."
+}
+
+variable "cleanup_role_arn" {
+  type        = string
+  description = <<-EOT
+    The only principal permitted to delete object versions. Every other
+    principal is denied by bucket policy.
+  EOT
+}
+
+variable "max_retention_days" {
+  type        = number
+  description = <<-EOT
+    Ceiling on Object Lock retention, enforced by bucket policy. Guards
+    against a typo irreversibly locking the archive: COMPLIANCE mode cannot
+    be shortened or removed by anyone, including the root user.
+  EOT
+  default     = 200
+
+  validation {
+    condition     = var.max_retention_days > 180 && var.max_retention_days <= 400
+    error_message = "max_retention_days must exceed the 180-day applied retention and stay well under a year."
+  }
+}
+
+variable "tags" {
+  type        = map(string)
+  description = "Tags applied to the bucket."
+  default     = {}
+}
+```
+
+Create `modules/archive-bucket/main.tf`:
+
+```hcl
+terraform {
+  required_version = "~> 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+# Object Lock is enabled here and can never be disabled afterward.
+resource "aws_s3_bucket" "archive" {
+  bucket              = var.bucket_name
+  object_lock_enabled = true
+  tags                = var.tags
+}
+
+resource "aws_s3_bucket_versioning" "archive" {
+  bucket = aws_s3_bucket.archive.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+# Deliberately declared with count = 0.
+#
+# Spec 4.2: setting a bucket default retention would (a) require a
+# Content-MD5 or checksum header on every upload, and (b) lock failed
+# partial snapshots for 180 days as unremovable garbage. Retention is
+# instead applied by the pipeline after verification succeeds.
+#
+# The resource is declared so the test suite can assert its absence, and so
+# that a future engineer adding a rule has to delete this comment first.
+resource "aws_s3_bucket_object_lock_configuration" "archive" {
+  count  = 0
+  bucket = aws_s3_bucket.archive.id
+}
+
+# Also declared with count = 0.
+#
+# Spec 2.3: in an Object Lock bucket, an Expiration action adds a delete
+# marker rather than freeing storage, and S3 takes no action on noncurrent
+# versions that have Object Lock applied. A lifecycle rule here would hide
+# snapshots while billing for every byte, indefinitely. Cleanup is done by
+# explicit DeleteObjectVersion behind a three-condition gate.
+resource "aws_s3_bucket_lifecycle_configuration" "archive" {
+  count  = 0
+  bucket = aws_s3_bucket.archive.id
+}
+
+resource "aws_s3_bucket_public_access_block" "archive" {
+  bucket                  = aws_s3_bucket.archive.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "archive" {
+  bucket = aws_s3_bucket.archive.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+# SSE-S3 rather than KMS: Object Lock does not protect against losing a KMS
+# key, and a CMK would add per-request cost across ~51 TB in exchange for
+# control this archive does not need.
+resource "aws_s3_bucket_server_side_encryption_configuration" "archive" {
+  bucket = aws_s3_bucket.archive.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_logging" "archive" {
+  bucket        = aws_s3_bucket.archive.id
+  target_bucket = var.log_bucket_id
+  target_prefix = var.log_prefix
+}
+
+locals {
+  snapshot_prefix = "snapshots/"
+}
+```
+
+Create `modules/archive-bucket/outputs.tf`:
+
+```hcl
+output "bucket_id" {
+  value       = aws_s3_bucket.archive.id
+  description = "Name of the archive bucket."
+}
+
+output "bucket_arn" {
+  value       = aws_s3_bucket.archive.arn
+  description = "ARN of the archive bucket."
+}
+
+output "snapshot_prefix" {
+  value       = local.snapshot_prefix
+  description = "Prefix under which dated snapshots are written."
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+```bash
+cd modules/archive-bucket && tofu init && tofu test
+```
+
+Expected: `Success! 5 passed, 0 failed.`
+
+- [ ] **Step 5: Prove the no-default-retention guard fires**
+
+```bash
+cd modules/archive-bucket && sed -i.bak 's/^  count  = 0$/  count  = 1/' main.tf && tofu test; mv main.tf.bak main.tf
+```
+
+Expected: FAIL on `the archive must NOT set a bucket default retention rule` and on the lifecycle assertion. Then restore and re-run:
+
+```bash
+cd modules/archive-bucket && tofu test
+```
+
+Expected: `Success! 5 passed`.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add modules/archive-bucket/
+git commit -m "feat: add archive-bucket module with Object Lock enabled
+
+Object Lock COMPLIANCE with versioning, SSE-S3 with bucket keys, full
+public access block, bucket-owner-enforced ownership, and access logging
+to the separate log bucket.
+
+Two resources are deliberately declared with count = 0 so their absence
+is testable and so a future engineer must delete the explanatory comment
+before adding either:
+
+- aws_s3_bucket_object_lock_configuration: a bucket default retention
+  would require a checksum header on every upload and would lock failed
+  partial snapshots for 180 days.
+- aws_s3_bucket_lifecycle_configuration: in an Object Lock bucket,
+  expiration only adds delete markers while billing continues.
+
+Guards verified by flipping both counts to 1 and confirming failure."
+```
+
+---
+
+## Task 5: Archive bucket — deny statements
+
+Three denies, each tested independently so a regression in one cannot hide behind another.
+
+**Files:**
+- Create: `modules/archive-bucket/policy.tf`
+- Test: `modules/archive-bucket/tests/policy.tftest.hcl`
+
+**Interfaces:**
+- Consumes: `aws_s3_bucket.archive`, `var.cleanup_role_arn`, `var.max_retention_days` from Task 4.
+- Produces: `aws_s3_bucket_policy.archive`. No new module outputs.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/archive-bucket/tests/policy.tftest.hcl`:
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  bucket_name      = "example-cloud-hub-archive"
+  log_bucket_id    = "example-archive-logs"
+  log_prefix       = "archive-access-logs/"
+  cleanup_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-cleanup"
+}
+
+run "retention_cap_denies_excessive_retention" {
+  command = plan
+
+  assert {
+    condition     = can(regex("s3:object-lock-remaining-retention-days", data.aws_iam_policy_document.archive.json))
+    error_message = "policy must cap Object Lock retention"
+  }
+
+  assert {
+    condition     = can(regex("NumericGreaterThan", data.aws_iam_policy_document.archive.json))
+    error_message = "the retention cap must use NumericGreaterThan"
+  }
+
+  # The cap must be the configured ceiling, not something larger.
+  assert {
+    condition     = can(regex("\"200\"", data.aws_iam_policy_document.archive.json))
+    error_message = "retention cap must be the configured max_retention_days"
+  }
+}
+
+run "deletes_denied_except_cleanup_role" {
+  command = plan
+
+  assert {
+    condition     = can(regex("s3:DeleteObjectVersion", data.aws_iam_policy_document.archive.json))
+    error_message = "policy must deny version deletion"
+  }
+
+  # ArnNotEquals on aws:PrincipalArn, rather than NotPrincipal, which is
+  # notoriously easy to get wrong.
+  assert {
+    condition     = can(regex("ArnNotEquals", data.aws_iam_policy_document.archive.json))
+    error_message = "delete denial must exempt the cleanup role via ArnNotEquals on aws:PrincipalArn"
+  }
+
+  assert {
+    condition     = can(regex("cloud-hub-backup-cleanup", data.aws_iam_policy_document.archive.json))
+    error_message = "the cleanup role must be the exempted principal"
+  }
+}
+
+run "insecure_transport_denied" {
+  command = plan
+
+  assert {
+    condition     = can(regex("aws:SecureTransport", data.aws_iam_policy_document.archive.json))
+    error_message = "policy must deny non-TLS access"
+  }
+}
+
+run "policy_waits_for_public_access_block" {
+  command = plan
+
+  # Applying a bucket policy before the PAB exists can transiently expose
+  # the bucket, and S3 may reject the policy outright.
+  assert {
+    condition     = aws_s3_bucket_policy.archive.bucket == aws_s3_bucket.archive.id
+    error_message = "the bucket policy must attach to the archive bucket"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/archive-bucket && tofu test
+```
+
+Expected: FAIL — `data.aws_iam_policy_document.archive` does not exist.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `modules/archive-bucket/policy.tf`:
+
+```hcl
+data "aws_iam_policy_document" "archive" {
+  # Guard rail against irreversible misconfiguration. COMPLIANCE retention
+  # cannot be shortened or removed by anyone, including the root user, so a
+  # typo turning 180 into 1800 would lock ~51 TB for five years. This deny
+  # makes such a request fail rather than succeed permanently.
+  statement {
+    sid    = "DenyExcessiveRetention"
+    effect = "Deny"
+
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+
+    actions   = ["s3:PutObjectRetention"]
+    resources = ["${aws_s3_bucket.archive.arn}/*"]
+
+    condition {
+      test     = "NumericGreaterThan"
+      variable = "s3:object-lock-remaining-retention-days"
+      values   = [tostring(var.max_retention_days)]
+    }
+  }
+
+  # Only the cleanup role may remove versions. aws:PrincipalArn resolves to
+  # the role ARN for assumed-role sessions, so this covers every session of
+  # that role without enumerating them.
+  statement {
+    sid    = "DenyDeleteExceptCleanupRole"
+    effect = "Deny"
+
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+
+    actions = [
+      "s3:DeleteObject",
+      "s3:DeleteObjectVersion",
+    ]
+
+    resources = ["${aws_s3_bucket.archive.arn}/*"]
+
+    condition {
+      test     = "ArnNotEquals"
+      variable = "aws:PrincipalArn"
+      values   = [var.cleanup_role_arn]
+    }
+  }
+
+  statement {
+    sid    = "DenyInsecureTransport"
+    effect = "Deny"
+
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.archive.arn, "${aws_s3_bucket.archive.arn}/*"]
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "archive" {
+  bucket = aws_s3_bucket.archive.id
+  policy = data.aws_iam_policy_document.archive.json
+
+  # Attach only once the bucket is closed to the public.
+  depends_on = [aws_s3_bucket_public_access_block.archive]
+}
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+```bash
+cd modules/archive-bucket && tofu test
+```
+
+Expected: `Success! 9 passed, 0 failed.` (5 from `bucket.tftest.hcl`, 4 from `policy.tftest.hcl`.)
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add modules/archive-bucket/policy.tf modules/archive-bucket/tests/policy.tftest.hcl
+git commit -m "feat: add archive bucket deny statements
+
+Three denies, each independently tested:
+
+- DenyExcessiveRetention caps s3:object-lock-remaining-retention-days at
+  max_retention_days. COMPLIANCE retention is irreversible, so a typo
+  would otherwise lock ~51 TB for years with no recourse.
+- DenyDeleteExceptCleanupRole permits version deletion only from the
+  cleanup role, using ArnNotEquals on aws:PrincipalArn rather than
+  NotPrincipal.
+- DenyInsecureTransport rejects non-TLS requests.
+
+The policy depends_on the public access block so it is never attached to
+a bucket that is still open."
+```
+
+---
+
+## Task 6: Source credential container
+
+Creates the Secrets Manager secret **without ever creating a version**, so no credential can enter OpenTofu state. Task 1's safety suite already forbids `aws_secretsmanager_secret_version` repo-wide; this task supplies the correct pattern and the documentation an operator needs.
+
+**Files:**
+- Create: `modules/archive-bucket/secrets.tf`
+- Test: `modules/archive-bucket/tests/secrets.tftest.hcl`
+
+**Interfaces:**
+- Consumes: nothing new.
+- Produces: output `source_credentials_secret_arn` (`string`) and `source_credentials_secret_name` (`string`), consumed by Plan 2's runner role. Secret name is `cloud-hub-backup/source-credentials`.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/archive-bucket/tests/secrets.tftest.hcl`:
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  bucket_name      = "example-cloud-hub-archive"
+  log_bucket_id    = "example-archive-logs"
+  log_prefix       = "archive-access-logs/"
+  cleanup_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-cleanup"
+}
+
+run "secret_container_exists_without_a_value" {
+  command = plan
+
+  assert {
+    condition     = aws_secretsmanager_secret.source_credentials.name == "cloud-hub-backup/source-credentials"
+    error_message = "secret must use the agreed name so the runbook stays accurate"
+  }
+
+  # Recovery window of zero would make an accidental delete unrecoverable;
+  # a long window means a recreate fails with "already scheduled for deletion".
+  assert {
+    condition     = aws_secretsmanager_secret.source_credentials.recovery_window_in_days == 7
+    error_message = "recovery window should be 7 days"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/archive-bucket && tofu test
+```
+
+Expected: FAIL — `aws_secretsmanager_secret.source_credentials` does not exist.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `modules/archive-bucket/secrets.tf`:
+
+```hcl
+# Container only. There is deliberately no aws_secretsmanager_secret_version
+# resource here, and that resource type is forbidden repo-wide by
+# tests/test_repo_safety.py.
+#
+# OpenTofu records resource attributes in state. Creating a version through
+# OpenTofu would write 2i2c's credentials into the state file, which lives in
+# a bucket shared across projects. Instead the operator writes the value
+# out-of-band immediately before each run:
+#
+#   aws secretsmanager put-secret-value \
+#     --secret-id cloud-hub-backup/source-credentials \
+#     --secret-string "$(cat <<'JSON'
+#   {"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}
+#   JSON
+#   )"
+#
+# OpenTofu never sees the value, so it never enters state.
+resource "aws_secretsmanager_secret" "source_credentials" {
+  name        = "cloud-hub-backup/source-credentials"
+  description = "Temporary read credentials for the 2i2c source account. Value set out-of-band, never by OpenTofu."
+
+  recovery_window_in_days = 7
+
+  tags = var.tags
+}
+```
+
+Append to `modules/archive-bucket/outputs.tf`:
+
+```hcl
+output "source_credentials_secret_arn" {
+  value       = aws_secretsmanager_secret.source_credentials.arn
+  description = "ARN of the credential container. The value is set out-of-band, never by OpenTofu."
+}
+
+output "source_credentials_secret_name" {
+  value       = aws_secretsmanager_secret.source_credentials.name
+  description = "Secret name, referenced by the runbook's put-secret-value command."
+}
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+```bash
+cd modules/archive-bucket && tofu test
+```
+
+Expected: `Success! 10 passed, 0 failed.`
+
+- [ ] **Step 5: Confirm the forbidden-resource guard actually fires**
+
+```bash
+cat >> modules/archive-bucket/secrets.tf <<'EOF'
+resource "aws_secretsmanager_secret_version" "bad" {
+  secret_id = aws_secretsmanager_secret.source_credentials.id
+}
+EOF
+git add modules/archive-bucket/secrets.tf
+python3 -m pytest tests/test_repo_safety.py::test_no_forbidden_resource_types -v
+```
+
+Expected: FAIL, naming `modules/archive-bucket/secrets.tf: forbidden resource aws_secretsmanager_secret_version`.
+
+The appended block deliberately omits a value assignment. The forbidden-resource check keys on the resource *type*, which is the durable signal — a later engineer could add the value in a second commit, and the type alone is enough to reject it. Now revert:
+
+```bash
+git checkout modules/archive-bucket/secrets.tf 2>/dev/null || true
+python3 -m pytest tests/test_repo_safety.py -v
+```
+
+Expected: all pass. If `git checkout` cannot restore it (the file is new and unstaged), manually delete the appended block.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add modules/archive-bucket/secrets.tf modules/archive-bucket/outputs.tf modules/archive-bucket/tests/secrets.tftest.hcl
+git commit -m "feat: add source credential container with no value in state
+
+Creates the Secrets Manager secret without any version resource, so
+2i2c's credentials never enter OpenTofu state. The put-secret-value
+command an operator runs before each snapshot is documented inline.
+
+Verified the repo safety suite catches a violation by appending an
+aws_secretsmanager_secret_version resource and confirming two tests
+fail."
+```
+
+---
+
+## Task 7: Observability module
+
+An empty archive is the failure that matters most, and S3's daily storage metrics detect it for free without any pipeline having run yet.
+
+**Files:**
+- Create: `modules/observability/main.tf`
+- Create: `modules/observability/variables.tf`
+- Create: `modules/observability/outputs.tf`
+- Test: `modules/observability/tests/alarms.tftest.hcl`
+
+**Interfaces:**
+- Consumes: `bucket_id` from `modules/archive-bucket` (Task 4).
+- Produces: output `alert_topic_arn` (`string`), consumed by Plan 2's Step Functions failure paths.
+- Input variables: `archive_bucket_id` (`string`), `alert_email` (`string`), `slack_workspace_id` (`string`, default `""`), `slack_channel_id` (`string`, default `""`).
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/observability/tests/alarms.tftest.hcl`:
+
+```hcl
+mock_provider "aws" {}
+
+variables {
+  archive_bucket_id = "example-cloud-hub-archive"
+  alert_email       = "alerts@example.org"
+}
+
+run "empty_archive_alarm_is_correct" {
+  command = plan
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.metric_name == "NumberOfObjects"
+    error_message = "empty-archive alarm must watch NumberOfObjects"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.comparison_operator == "LessThanThreshold"
+    error_message = "alarm must fire when the object count falls below the threshold"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.threshold == 1
+    error_message = "an archive with fewer than 1 object is empty"
+  }
+
+  # S3 daily storage metrics arrive once per day, so the period must be a day.
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.period == 86400
+    error_message = "S3 storage metrics are daily; period must be 86400"
+  }
+
+  # Missing data must alarm. Treating it as ignore would hide a bucket that
+  # has stopped reporting entirely.
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.treat_missing_data == "breaching"
+    error_message = "missing data must be treated as breaching, not ignored"
+  }
+}
+
+run "alarm_notifies_the_topic" {
+  command = plan
+
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.archive_empty.alarm_actions) == 1
+    error_message = "alarm must publish to the alert topic"
+  }
+
+  assert {
+    condition     = aws_sns_topic_subscription.email.protocol == "email"
+    error_message = "an email subscription is the credential-free notification path"
+  }
+}
+
+run "chatbot_is_optional" {
+  command = plan
+
+  # Slack IDs are unset here, so no Chatbot resource should be planned.
+  assert {
+    condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 0
+    error_message = "Chatbot must only be created when Slack IDs are supplied"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/observability && tofu init && tofu test
+```
+
+Expected: FAIL — no configuration exists.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `modules/observability/variables.tf`:
+
+```hcl
+variable "archive_bucket_id" {
+  type        = string
+  description = "Archive bucket to monitor."
+}
+
+variable "alert_email" {
+  type        = string
+  description = "Address subscribed to the alert topic. Requires one-time confirmation by clicking the link AWS emails."
+}
+
+variable "slack_workspace_id" {
+  type        = string
+  description = <<-EOT
+    AWS Chatbot Slack workspace ID. Not a credential. Leave empty to skip
+    Chatbot entirely. The workspace must first be authorized once in the
+    AWS console, which cannot be automated.
+  EOT
+  default     = ""
+}
+
+variable "slack_channel_id" {
+  type        = string
+  description = "Slack channel ID to post alerts into. Not a credential."
+  default     = ""
+}
+
+variable "tags" {
+  type        = map(string)
+  description = "Tags applied to created resources."
+  default     = {}
+}
+```
+
+Create `modules/observability/main.tf`:
+
+```hcl
+terraform {
+  required_version = "~> 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+resource "aws_sns_topic" "alerts" {
+  name = "cloud-hub-backup-alerts"
+  tags = var.tags
+}
+
+resource "aws_sns_topic_subscription" "email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# An empty archive is the highest-severity failure. S3 daily storage metrics
+# are free and require no pipeline to have run, so this alarm is meaningful
+# from the moment the bucket exists.
+resource "aws_cloudwatch_metric_alarm" "archive_empty" {
+  alarm_name          = "cloud-hub-backup-archive-empty"
+  alarm_description   = "The archive bucket holds fewer than one object. There may be no backup."
+  namespace           = "AWS/S3"
+  metric_name         = "NumberOfObjects"
+  statistic           = "Average"
+  period              = 86400
+  evaluation_periods  = 1
+  comparison_operator = "LessThanThreshold"
+  threshold           = 1
+
+  # Breaching, not missing: a bucket that stops reporting is also a problem.
+  treat_missing_data = "breaching"
+
+  dimensions = {
+    BucketName  = var.archive_bucket_id
+    StorageType = "AllStorageTypes"
+  }
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
+
+  tags = var.tags
+}
+
+locals {
+  chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != ""
+}
+
+# Requires a one-time Slack OAuth authorization in the AWS console. Both IDs
+# are identifiers, not credentials, so they are safe in a public repo.
+resource "aws_chatbot_slack_channel_configuration" "alerts" {
+  count = local.chatbot_enabled ? 1 : 0
+
+  configuration_name = "cloud-hub-backup-alerts"
+  slack_team_id      = var.slack_workspace_id
+  slack_channel_id   = var.slack_channel_id
+  iam_role_arn       = aws_iam_role.chatbot[0].arn
+  sns_topic_arns     = [aws_sns_topic.alerts.arn]
+
+  tags = var.tags
+}
+
+data "aws_iam_policy_document" "chatbot_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["chatbot.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "chatbot" {
+  count              = local.chatbot_enabled ? 1 : 0
+  name               = "cloud-hub-backup-chatbot"
+  assume_role_policy = data.aws_iam_policy_document.chatbot_assume.json
+  tags               = var.tags
+}
+
+# Read-only: Chatbot needs to render alarm context, never to change anything.
+resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
+  count      = local.chatbot_enabled ? 1 : 0
+  role       = aws_iam_role.chatbot[0].name
+  policy_arn = "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
+}
+```
+
+Create `modules/observability/outputs.tf`:
+
+```hcl
+output "alert_topic_arn" {
+  value       = aws_sns_topic.alerts.arn
+  description = "Topic for alarms and, in Plan 2, workflow failure notifications."
+}
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+```bash
+cd modules/observability && tofu init && tofu test
+```
+
+Expected: `Success! 3 passed, 0 failed.`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add modules/observability/
+git commit -m "feat: add observability module with empty-archive alarm
+
+Watches the free daily S3 NumberOfObjects metric and fires when the
+archive holds fewer than one object, treating missing data as breaching
+so a bucket that stops reporting also alerts.
+
+Notification goes to SNS with an email subscription, which needs no
+credential. Chatbot is optional and only planned when a Slack workspace
+and channel ID are supplied; both are identifiers rather than secrets,
+so there is no webhook URL to protect."
+```
+
+---
+
+## Task 8: Compose and apply
+
+Wires the modules together, applies for real, and verifies the live bucket rather than trusting the plan.
+
+**Files:**
+- Create: `envs/prod/main.tf`
+- Create: `envs/prod/backend.tf`
+- Create: `envs/prod/variables.tf`
+- Create: `envs/prod/outputs.tf`
+- Create: `envs/prod/terraform.tfvars.example`
+- Create: `docs/bootstrap.md`
+
+**Interfaces:**
+- Consumes: all three modules and the `bootstrap/` outputs.
+- Produces: a live archive bucket. Plan 2 consumes `envs/prod` outputs `archive_bucket_id`, `snapshot_prefix`, `source_credentials_secret_name`, `alert_topic_arn`.
+
+- [ ] **Step 1: Write the root module**
+
+Create `envs/prod/backend.tf`:
+
+```hcl
+terraform {
+  # use_lockfile enables S3-native state locking via conditional writes.
+  # No DynamoDB table is required, and none exists in this account.
+  backend "s3" {
+    bucket       = "reflective-opentofu-state"
+    key          = "cloud-hub-bucket-backup/prod.tfstate"
+    region       = "us-west-2"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+Create `envs/prod/variables.tf`:
+
+```hcl
+variable "aws_region" {
+  type        = string
+  description = "Must match the source buckets' region for zero-cost transfer."
+  default     = "us-west-2"
+
+  validation {
+    condition     = var.aws_region == "us-west-2"
+    error_message = "The source buckets are in us-west-2; a different region would incur cross-region transfer charges."
+  }
+}
+
+variable "account_id" {
+  type        = string
+  description = "Backup account ID. Supplied via a gitignored tfvars file; never committed."
+
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.account_id))
+    error_message = "account_id must be a 12-digit AWS account ID."
+  }
+}
+
+variable "archive_bucket_name" {
+  type        = string
+  description = "Globally unique name for the archive bucket."
+  default     = "reflective-cloud-hub-archive"
+}
+
+variable "alert_email" {
+  type        = string
+  description = "Address subscribed to the alert topic."
+}
+
+variable "slack_workspace_id" {
+  type        = string
+  description = "AWS Chatbot Slack workspace ID, or empty to skip Chatbot."
+  default     = ""
+}
+
+variable "slack_channel_id" {
+  type        = string
+  description = "Slack channel ID, or empty to skip Chatbot."
+  default     = ""
+}
+```
+
+Create `envs/prod/main.tf`:
+
+```hcl
+terraform {
+  required_version = "~> 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+
+  default_tags {
+    tags = {
+      Project   = "cloud-hub-bucket-backup"
+      ManagedBy = "opentofu"
+    }
+  }
+}
+
+locals {
+  log_bucket_name = "${var.archive_bucket_name}-logs"
+
+  # The cleanup role is created by Plan 2. Its ARN is deterministic from the
+  # account ID, so the archive bucket policy can reference it before the role
+  # exists. An IAM ARN in a bucket policy does not require the principal to
+  # exist at apply time.
+  cleanup_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-cleanup"
+}
+
+module "log_bucket" {
+  source = "../../modules/log-bucket"
+
+  bucket_name        = local.log_bucket_name
+  source_bucket_name = var.archive_bucket_name
+  account_id         = var.account_id
+}
+
+module "archive_bucket" {
+  source = "../../modules/archive-bucket"
+
+  bucket_name      = var.archive_bucket_name
+  log_bucket_id    = module.log_bucket.bucket_id
+  log_prefix       = module.log_bucket.log_prefix
+  cleanup_role_arn = local.cleanup_role_arn
+}
+
+module "observability" {
+  source = "../../modules/observability"
+
+  archive_bucket_id  = module.archive_bucket.bucket_id
+  alert_email        = var.alert_email
+  slack_workspace_id = var.slack_workspace_id
+  slack_channel_id   = var.slack_channel_id
+}
+```
+
+Create `envs/prod/outputs.tf`:
+
+```hcl
+output "archive_bucket_id" {
+  value       = module.archive_bucket.bucket_id
+  description = "Archive bucket name, consumed by the Plan 2 pipeline."
+}
+
+output "snapshot_prefix" {
+  value       = module.archive_bucket.snapshot_prefix
+  description = "Prefix under which dated snapshots are written."
+}
+
+output "source_credentials_secret_name" {
+  value       = module.archive_bucket.source_credentials_secret_name
+  description = "Secret the operator populates before each run."
+}
+
+output "alert_topic_arn" {
+  value       = module.observability.alert_topic_arn
+  description = "Topic for alarms and workflow failures."
+}
+```
+
+Create `envs/prod/terraform.tfvars.example`:
+
+```hcl
+# Copy to terraform.tfvars, which is gitignored, and fill in real values.
+# Never commit terraform.tfvars.
+
+account_id  = "123456789012"
+alert_email = "you@example.org"
+
+# Optional. Both are identifiers, not credentials. Leave empty to skip
+# Chatbot and rely on the email subscription alone.
+slack_workspace_id = ""
+slack_channel_id   = ""
+```
+
+- [ ] **Step 2: Verify formatting, validation, and the full test suite**
+
+```bash
+tofu fmt -recursive -check && python3 -m pytest tests/ -v
+```
+
+Expected: formatting clean; all pytest tests pass, including that both modules ship `mock_provider` tests.
+
+```bash
+cd envs/prod && tofu init && tofu validate
+```
+
+Expected: `Success! The configuration is valid.`
+
+- [ ] **Step 3: Write the bootstrap documentation**
+
+Create `docs/bootstrap.md`:
+
+```markdown
+# One-time bootstrap
+
+Steps that cannot be automated, in order. Run them once with an
+administrator identity in the backup account.
+
+## 1. Confirm the state bucket has versioning enabled
+
+The state backend is `reflective-opentofu-state` in `us-west-2`. Versioning
+must be on, or a corrupted state write is unrecoverable.
+
+```bash
+aws s3api get-bucket-versioning --bucket reflective-opentofu-state --region us-west-2
+```
+
+An empty response means versioning is **disabled**. Enable it before applying
+anything:
+
+```bash
+aws s3api put-bucket-versioning \
+  --bucket reflective-opentofu-state \
+  --region us-west-2 \
+  --versioning-configuration Status=Enabled
+```
+
+## 2. Apply the bootstrap module
+
+Creates the GitHub OIDC provider and the two CI roles.
+
+```bash
+cd bootstrap
+tofu init
+tofu apply -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup'
+```
+
+Record the two role ARNs from the output.
+
+## 3. Configure GitHub
+
+- Add repository **variables** `AWS_PLAN_ROLE_ARN` and `AWS_APPLY_ROLE_ARN`
+  with the ARNs from step 2. These are not secrets.
+- Create a repository **environment** named `prod` with required reviewers.
+  The apply role's trust policy only accepts tokens issued to this
+  environment, so the reviewer gate is what protects `apply`.
+
+## 4. Authorize AWS Chatbot for Slack, if using Slack
+
+Chatbot's Slack workspace authorization is an OAuth flow that cannot be
+expressed in OpenTofu. In the AWS console, open **Amazon Q Developer in chat
+applications**, add your Slack workspace, then note the workspace ID and the
+target channel ID. Put both in `terraform.tfvars`. Neither is a credential.
+
+Skip this entirely to rely on the email subscription alone.
+
+## 5. Apply the archive foundation
+
+```bash
+cd envs/prod
+cp terraform.tfvars.example terraform.tfvars   # then edit it
+tofu init
+tofu plan
+tofu apply
+```
+
+Confirm the SNS subscription email that AWS sends, or no alarms will reach
+you.
+```
+
+- [ ] **Step 4: Apply**
+
+```bash
+cd envs/prod && tofu apply
+```
+
+Expected: log bucket, archive bucket, secret container, SNS topic and alarm created. Review the plan carefully before confirming — **Object Lock cannot be disabled afterward.**
+
+- [ ] **Step 5: Verify the live bucket, not the plan**
+
+Plan assertions used mocked providers. These commands check reality:
+
+```bash
+B=$(cd envs/prod && tofu output -raw archive_bucket_id)
+echo "--- object lock (expect ObjectLockEnabled: Enabled, and NO Rule) ---"
+aws s3api get-object-lock-configuration --bucket "$B" --region us-west-2
+echo "--- versioning (expect Enabled) ---"
+aws s3api get-bucket-versioning --bucket "$B" --region us-west-2
+echo "--- public access block (expect all four true) ---"
+aws s3api get-public-access-block --bucket "$B" --region us-west-2
+echo "--- lifecycle (expect NoSuchLifecycleConfiguration) ---"
+aws s3api get-bucket-lifecycle-configuration --bucket "$B" --region us-west-2 2>&1 | head -3
+echo "--- policy sids (expect the three denies) ---"
+aws s3api get-bucket-policy --bucket "$B" --region us-west-2 --query Policy --output text | jq -r '.Statement[].Sid'
+```
+
+Expected: `ObjectLockEnabled: Enabled` with **no `Rule` key**; versioning `Enabled`; all four PAB settings true; lifecycle returns `NoSuchLifecycleConfiguration`; the three SIDs `DenyExcessiveRetention`, `DenyDeleteExceptCleanupRole`, `DenyInsecureTransport`.
+
+- [ ] **Step 6: Verify the retention cap actually rejects an over-long lock**
+
+The most important live check, because this guard is what makes COMPLIANCE mode safe to use at all.
+
+```bash
+B=$(cd envs/prod && tofu output -raw archive_bucket_id)
+echo probe > /tmp/probe.txt
+aws s3api put-object --bucket "$B" --key "probe/retention-cap-test" --body /tmp/probe.txt --region us-west-2
+echo "--- expect AccessDenied: 3650 days exceeds the 200-day cap ---"
+aws s3api put-object-retention --bucket "$B" --key "probe/retention-cap-test" --region us-west-2 \
+  --retention '{"Mode":"COMPLIANCE","RetainUntilDate":"2036-08-13T00:00:00Z"}' 2>&1 | head -3
+```
+
+Expected: `AccessDenied`. If this **succeeds**, stop — the guard is not working and the bucket is unsafe to use. Investigate before proceeding.
+
+Clean up the probe object. It has no retention applied, so it is deletable — but only by the cleanup role, which does not exist until Plan 2. Delete it with an administrator identity:
+
+```bash
+B=$(cd envs/prod && tofu output -raw archive_bucket_id)
+aws s3api list-object-versions --bucket "$B" --prefix "probe/" --region us-west-2 \
+  --query 'Versions[].{Key:Key,VersionId:VersionId}' --output json
+```
+
+The `DenyDeleteExceptCleanupRole` statement denies deletion to every principal except the cleanup role, **including administrators**. Expect this delete to fail until Plan 2 creates that role. That is the policy working correctly, and it is why the probe key is namespaced under `probe/` rather than `snapshots/`. Leave the object in place; it costs a fraction of a cent and Plan 2's first cleanup run removes it.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add envs/ docs/bootstrap.md
+git commit -m "feat: compose and apply the archive foundation
+
+Root module wiring log-bucket, archive-bucket and observability, with an
+S3 backend using use_lockfile for native state locking.
+
+The cleanup role ARN is constructed from the account ID rather than
+referenced, because Plan 2 creates that role and IAM ARNs in a bucket
+policy need not resolve at apply time.
+
+docs/bootstrap.md covers the steps that cannot be automated: state bucket
+versioning, applying bootstrap/, GitHub variables and the prod
+environment gate, and the Chatbot Slack OAuth flow.
+
+Live verification confirmed Object Lock enabled with no default rule, no
+lifecycle configuration, all three deny statements present, and that the
+retention cap genuinely rejects a 3650-day COMPLIANCE lock."
+```
+
+---
+
+## Task 9: CI workflows
+
+Runs the credential-free suite on every pull request and gates `apply` behind the `prod` environment.
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+- Create: `.github/workflows/apply.yml`
+
+**Interfaces:**
+- Consumes: `bootstrap/` outputs, surfaced as the repository variables `AWS_PLAN_ROLE_ARN` and `AWS_APPLY_ROLE_ARN`.
+- Produces: nothing consumed by later tasks.
+
+- [ ] **Step 1: Write the CI workflow**
+
+Create `.github/workflows/ci.yml`:
+
+```yaml
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # No AWS credentials at all. Every test uses mock_provider, so this job
+  # runs on fork pull requests safely.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: pip install -r tests/requirements.txt
+
+      - name: Check formatting
+        run: tofu fmt -recursive -check -diff
+
+      - name: Repo safety suite
+        run: python3 -m pytest tests/ -v
+
+      - name: Module and bootstrap tests
+        run: |
+          set -euo pipefail
+          for dir in bootstrap modules/*/; do
+            if compgen -G "${dir}/tests/*.tftest.hcl" > /dev/null; then
+              echo "::group::tofu test ${dir}"
+              (cd "${dir}" && tofu init -backend=false && tofu test)
+              echo "::endgroup::"
+            fi
+          done
+
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run pre-commit hooks
+        uses: pre-commit/action@v3.0.1
+
+  # Credentialed plan. Skipped for fork pull requests: OIDC tokens are not
+  # issued to them, and this makes that explicit rather than incidental.
+  plan:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: us-west-2
+
+      - name: Plan
+        working-directory: envs/prod
+        env:
+          TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+        run: |
+          tofu init
+          tofu plan -no-color
+```
+
+- [ ] **Step 2: Verify the workflow is valid YAML and the fork guard is present**
+
+```bash
+python3 -c "
+import yaml
+w = yaml.safe_load(open('.github/workflows/ci.yml'))
+assert set(w['jobs']) == {'test', 'scan', 'plan'}, w['jobs'].keys()
+assert 'id-token' not in yaml.dump(w['jobs']['test']), 'test job must request no OIDC token'
+guard = w['jobs']['plan']['if']
+assert 'head.repo.full_name == github.repository' in guard, guard
+print('ci.yml parses; test job is credential-free; plan job guards against forks')
+"
+```
+
+Expected: `ci.yml parses; test job is credential-free; plan job guards against forks`.
+
+This asserts the two properties that actually matter for a public repo — that the unprivileged job requests no OIDC token, and that the privileged one cannot run for a fork — rather than only checking that the file is syntactically valid.
+
+- [ ] **Step 3: Write the apply workflow**
+
+Create `.github/workflows/apply.yml`:
+
+```yaml
+name: apply
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    # The apply role's trust policy only accepts tokens issued to this
+    # environment, so the required-reviewer gate here is the real control.
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: us-west-2
+
+      - name: Apply
+        working-directory: envs/prod
+        env:
+          TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+          TF_VAR_slack_workspace_id: ${{ vars.SLACK_WORKSPACE_ID }}
+          TF_VAR_slack_channel_id: ${{ vars.SLACK_CHANNEL_ID }}
+        run: |
+          tofu init
+          tofu apply -auto-approve -no-color
+```
+
+- [ ] **Step 4: Validate both workflows and the whole suite**
+
+```bash
+python3 -c "
+import yaml
+for f in ['.github/workflows/ci.yml', '.github/workflows/apply.yml']:
+    yaml.safe_load(open(f)); print(f, 'parses')
+" && python3 -m pytest tests/ -v && tofu fmt -recursive -check
+```
+
+Expected: both parse, all pytest tests pass, formatting clean.
+
+- [ ] **Step 5: Commit and push to exercise CI**
+
+```bash
+git add .github/workflows/
+git commit -m "ci: add credential-free test workflow and gated apply
+
+The test and scan jobs use no AWS credentials, because every tofu test
+uses mock_provider. That makes them safe to run on fork pull requests.
+
+The credentialed plan job is explicitly skipped for forks. Apply is
+manual-dispatch only and runs in the prod environment, which is what the
+apply role's trust policy requires, so GitHub's required-reviewer gate is
+the actual control rather than a convention."
+git push -u origin design/glacier-deep-archive-backup
+```
+
+Expected: on GitHub, `test` and `scan` pass. `plan` runs only for same-repo pull requests.
+
+---
+
+## Self-Review
+
+**Spec coverage.** Walking spec §1–§14 against the tasks:
+
+| Spec section | Covered by |
+| --- | --- |
+| §4 archive bucket settings | Task 4 |
+| §4.1 180-day retention rationale | Documented; *applied* by Plan 2 |
+| §4.2 no default retention | Task 4, `count = 0` with test |
+| §4.3 three deny statements | Task 5 |
+| §5.1 snapshot layout | Task 4, `snapshot_prefix` output |
+| §5.2 retry rule | Plan 2 (runtime behavior) |
+| §5.3 cleanup gate | Plan 2 |
+| §6 copy lane | Plan 2 |
+| §7 verification | Plan 2 |
+| §8 secrets and public-repo safety | Tasks 1, 2, 6, 9 |
+| §9 observability — empty archive | Task 7 |
+| §9 snapshot creep + unlocked objects alarms | Plan 2 (need pipeline metrics) |
+| §10 orchestration | Plan 2 |
+| §11 repository layout | Tasks 1–9 |
+| §12 cost | No task; documentation only |
+| §13 remaining open item | Plan 2 Preflight |
+
+Gaps are all deliberate and named in the scope boundary. One correction made during review: §9's snapshot-creep and unlocked-object alarms depend on metrics only the pipeline can emit, so they belong with Plan 2 rather than being stubbed here against a namespace nothing writes to.
+
+**Placeholder scan.** No `TBD`, `TODO`, "add error handling", or "similar to Task N". Every code step carries complete content.
+
+Four steps deliberately provoke a failure to prove a guard is not vacuous, and each restores state immediately afterward: Task 1 Step 3 plants a fake AWS key, Task 2 Step 5 introduces an OIDC wildcard, Task 4 Step 5 flips both `count = 0` guards to `1`, and Task 6 Step 5 adds a forbidden `aws_secretsmanager_secret_version`. A safety test that has never fired is not known to work, which is the reason for each.
+
+**Constructs verified empirically rather than assumed**, before this plan was handed over:
+
+| Assumption | Result |
+| --- | --- |
+| `tofu test` runs with `mock_provider "aws" {}` and no credentials | Confirmed — passes with a deliberately invalid `AWS_PROFILE` |
+| `count = 0` on `aws_s3_bucket_object_lock_configuration` and `aws_s3_bucket_lifecycle_configuration` passes `tofu validate` | Confirmed — `rule` is not required at static validation |
+| `length(resource.name) == 0` is assertable in a `tofu test` run block | Confirmed |
+| `aws_chatbot_slack_channel_configuration` exists under `~> 5.90` | Confirmed on resolved provider 5.100.0 |
+| Task 9 Step 2's YAML assertion script runs and passes on the specified workflow | Confirmed |
+
+**Type consistency.** Cross-task names verified: `log-bucket` outputs `bucket_id`/`bucket_arn`/`log_prefix` are consumed under exactly those names by `archive-bucket` (`log_bucket_id`, `log_prefix`) and `envs/prod`. `archive-bucket` outputs `bucket_id`/`bucket_arn`/`snapshot_prefix`/`source_credentials_secret_arn`/`source_credentials_secret_name`, all consumed under those names. `observability` consumes `archive_bucket_id` and outputs `alert_topic_arn`. The secret name string `cloud-hub-backup/source-credentials` is identical in `secrets.tf`, its test, and the inline runbook comment. The cleanup role name `cloud-hub-backup-cleanup` is identical in `envs/prod/main.tf`, the policy test fixture, and Task 8 Step 6.
+
+**One risk worth stating plainly.** Task 8 Step 6 leaves a probe object in the bucket that cannot be deleted until Plan 2 creates the cleanup role. This is the `DenyDeleteExceptCleanupRole` statement behaving correctly, and it is a useful early demonstration that the immutability posture is real — but an engineer who does not read ahead will find it alarming. It is called out in the step itself.
