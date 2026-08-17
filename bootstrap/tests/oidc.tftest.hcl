@@ -70,6 +70,35 @@ run "trust_policies_are_exact_match_and_wildcard_free" {
     ][0] == "sts.amazonaws.com"
     error_message = "trust policy must pin the sts.amazonaws.com audience"
   }
+
+  # The plan role's trust policy is exposed to every fork's pull requests, so
+  # it needs the same three guards as the apply role, not just the exact-
+  # subject check above. Without these, a regression that dropped the plan
+  # role's audience pin or introduced a wildcard/StringLike would pass
+  # silently.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:aud"]
+    ][0] == "sts.amazonaws.com"
+    error_message = "plan trust policy must pin the sts.amazonaws.com audience"
+  }
+
+  assert {
+    condition = !can(regex("\\*", [
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+    ][0]))
+    error_message = "plan role subject must contain no wildcard"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      !can(s.Condition.StringLike)
+    ])
+    error_message = "plan trust policy must use StringEquals, never StringLike"
+  }
 }
 
 run "plan_role_is_read_only" {

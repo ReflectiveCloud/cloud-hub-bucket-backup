@@ -90,6 +90,33 @@ resource "aws_iam_role_policy" "ci_plan_state" {
   policy = data.aws_iam_policy_document.ci_plan_state.json
 }
 
+# AWS-managed ReadOnlyAccess (attached above) includes account-wide
+# s3:GetObject, secretsmanager:GetSecretValue and kms:Decrypt -- object-level
+# data reads, not just metadata. ViewOnlyAccess would drop those but also
+# drops s3:GetBucketPolicy / s3:GetBucketVersioning that `tofu plan`'s refresh
+# needs, so it is not a substitute. This inline Deny wins over the managed
+# Allow instead: pull-request builds on a public repo can plan against this
+# infrastructure without being able to exfiltrate any object, secret, or
+# KMS-encrypted payload.
+data "aws_iam_policy_document" "ci_plan_deny_dataplane" {
+  statement {
+    effect = "Deny"
+    actions = [
+      "s3:GetObject",
+      "s3:GetObjectVersion",
+      "secretsmanager:GetSecretValue",
+      "kms:Decrypt",
+    ]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ci_plan_deny_dataplane" {
+  name   = "deny-dataplane-reads"
+  role   = aws_iam_role.ci_plan.id
+  policy = data.aws_iam_policy_document.ci_plan_deny_dataplane.json
+}
+
 # --- apply role: assumed only from the protected `prod` environment ---------
 
 data "aws_iam_policy_document" "ci_apply_assume" {
@@ -125,8 +152,9 @@ resource "aws_iam_role" "ci_apply" {
   depends_on = [aws_iam_openid_connect_provider.github]
 }
 
-# Scoped rather than AdministratorAccess: this role manages S3, IAM for the
-# runner, Secrets Manager containers, SNS, CloudWatch and Chatbot only.
+# Non-IAM infrastructure actions: S3, Secrets Manager containers, SNS,
+# CloudWatch and Chatbot. None of these can grant broader account access than
+# they name, so a wildcard resource carries no escalation risk.
 data "aws_iam_policy_document" "ci_apply_permissions" {
   statement {
     effect = "Allow"
@@ -141,10 +169,22 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "sns:*",
       "cloudwatch:*",
       "chatbot:*",
+    ]
+    resources = ["*"]
+  }
+
+  # IAM actions are their own statement, scoped to roles this project owns.
+  # An unscoped iam:AttachRolePolicy/iam:PutRolePolicy is a one-call privilege
+  # escalation on a public-repo CI role: attach AdministratorAccess to any
+  # role in the account, and the next API call in the same session has admin.
+  # Restricting the resource to the cloud-hub-backup-* naming prefix confines
+  # that power to roles this project itself manages.
+  statement {
+    effect = "Allow"
+    actions = [
       "iam:GetRole",
       "iam:CreateRole",
       "iam:DeleteRole",
-      "iam:PassRole",
       "iam:TagRole",
       "iam:AttachRolePolicy",
       "iam:DetachRolePolicy",
@@ -154,17 +194,42 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "iam:ListRolePolicies",
       "iam:ListAttachedRolePolicies",
     ]
-    resources = ["*"]
+    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
   }
 
-  # Never allow CI to weaken the archive's immutability.
+  # iam:PassRole is kept separate from the statement above and gated by
+  # iam:PassedToService: without that condition, passing a role to an
+  # arbitrary AWS service is itself a path to broader access than the
+  # attached policies alone would suggest.
+  statement {
+    effect    = "Allow"
+    actions   = ["iam:PassRole"]
+    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ec2.amazonaws.com", "states.amazonaws.com", "batchoperations.s3.amazonaws.com"]
+    }
+  }
+
+  # Never allow CI to weaken the archive's immutability. Scoped to the
+  # archive bucket alone (no wildcard on the name): a later task's separate
+  # log bucket legitimately needs s3:PutLifecycleConfiguration, and tofu
+  # needs s3:PutBucketPolicy account-wide to manage the archive's policy at
+  # all, so neither of those can be denied globally.
   statement {
     effect = "Deny"
     actions = [
       "s3:BypassGovernanceRetention",
       "s3:PutBucketVersioning",
+      "s3:PutBucketObjectLockConfiguration",
+      "s3:PutLifecycleConfiguration",
     ]
-    resources = ["*"]
+    resources = [
+      "arn:aws:s3:::${var.archive_bucket_name}",
+      "arn:aws:s3:::${var.archive_bucket_name}/*",
+    ]
   }
 }
 

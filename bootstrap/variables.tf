@@ -28,3 +28,13 @@ variable "aws_region" {
   description = "Region for the provider. All resources here are global IAM, but the provider requires it."
   default     = "us-west-2"
 }
+
+variable "archive_bucket_name" {
+  type        = string
+  description = <<-EOT
+    Name of the immutable archive bucket. The apply role's Deny on
+    retention-weakening actions is scoped to exactly this bucket ARN, so a
+    later task's separate log bucket keeps its own lifecycle rule.
+  EOT
+  default     = "reflective-cloud-hub-archive"
+}

@@ -47,14 +47,3 @@ terraform.rc
 __pycache__/
 *.pyc
 .pytest_cache/
-
-# Provider dependency lock files are excluded, not committed. Each one embeds
-# hex-digest checksums (h1:/zh: hashes) of provider release archives, and a
-# long-enough hex string has a real chance of containing 12 consecutive
-# digits that coincidentally match tests/test_repo_safety.py's bare-AWS-
-# account-id scan. That happened with bootstrap/.terraform.lock.hcl's
-# hashicorp/aws 5.100.0 darwin_arm64 zh: hash. The provider version
-# constraints in each module's required_providers block already bound the
-# resolved version, so re-running `tofu init` reproduces an equivalent lock
-# deterministically without needing the file tracked.
-.terraform.lock.hcl

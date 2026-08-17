@@ -43,6 +43,17 @@ ACCOUNT_ID_ALLOWLIST = {
     "123456789012",  # AWS's documentation placeholder, safe by convention
 }
 
+# Provider dependency lock files are exempt from the bare-account-id scan
+# only (see test_no_bare_account_ids). They embed long hex-digest checksums
+# (h1:/zh: hashes) of provider release archives, and a hex string long enough
+# has a real chance of containing 12 consecutive digits that coincidentally
+# look like an AWS account ID -- not because it recorded one. This happened
+# for real: bootstrap/.terraform.lock.hcl's hashicorp/aws 5.100.0
+# darwin_arm64 zh: hash contains "369445815903". The secret-pattern scan in
+# test_no_secrets_in_tracked_files is NOT given this exemption; lock files
+# must keep being scanned there in full.
+LOCK_FILENAMES = {".terraform.lock.hcl"}
+
 
 def tracked_files():
     out = subprocess.run(
@@ -84,6 +95,8 @@ def test_no_bare_account_ids():
     for path, body in text_files():
         if path.name == "test_repo_safety.py":
             continue
+        if path.name in LOCK_FILENAMES:
+            continue
         for match in ACCOUNT_ID.finditer(body):
             if match.group(0) in ACCOUNT_ID_ALLOWLIST:
                 continue
@@ -91,6 +104,32 @@ def test_no_bare_account_ids():
             findings.append(f"{rel}: bare account id {match.group(0)!r}")
     assert not findings, (
         "AWS account IDs must come from gitignored tfvars:\n" + "\n".join(findings)
+    )
+
+
+def test_account_id_pattern_fires_on_realistic_lock_file_hash_but_is_exempted():
+    """Regression test for a real false positive.
+
+    bootstrap/.terraform.lock.hcl's hashicorp/aws 5.100.0 darwin_arm64 zh:
+    checksum happens to contain a run of 12 consecutive digits
+    ("369445815903"), which test_no_bare_account_ids flagged as a bare AWS
+    account ID before lock files were added to LOCK_FILENAMES. This checks
+    both halves: the pattern really does fire on realistic lock-file content
+    (so the exemption is doing real work, not guarding against nothing), and
+    the lock filename is on the exemption list test_no_bare_account_ids
+    checks -- so this specific false positive cannot silently come back.
+    """
+    sample_lock_line = (
+        '    "zh:30457f36690c19307921885cc5e72b9dbeba369445815903acd5c39ac0e41e7a",\n'
+    )
+    match = ACCOUNT_ID.search(sample_lock_line)
+    assert match and match.group(0) == "369445815903", (
+        "fixture must reproduce the coincidental 12-digit run, or this test "
+        "is not exercising the false positive it claims to guard against"
+    )
+    assert ".terraform.lock.hcl" in LOCK_FILENAMES, (
+        "the lock filename skipped by test_no_bare_account_ids must be in "
+        "the exemption set checked here"
     )
 
 
