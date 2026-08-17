@@ -98,15 +98,28 @@ resource "aws_iam_role_policy" "ci_plan_state" {
 # Allow instead: pull-request builds on a public repo can plan against this
 # infrastructure without being able to exfiltrate any object, secret, or
 # KMS-encrypted payload.
+#
+# The object-read deny is split from the secret/key deny and carries a
+# not_resources carve-out for the state bucket: `tofu plan` itself reads the
+# state object from reflective-opentofu-state via the S3 backend, and an
+# explicit Deny overrides every Allow, so a blanket resources = ["*"] here
+# would break `plan` for every module with an S3 backend. Secrets Manager and
+# KMS have no equivalent legitimate-read requirement for a plan role, so that
+# statement keeps its unqualified resources = ["*"].
 data "aws_iam_policy_document" "ci_plan_deny_dataplane" {
   statement {
-    effect = "Deny"
-    actions = [
-      "s3:GetObject",
-      "s3:GetObjectVersion",
-      "secretsmanager:GetSecretValue",
-      "kms:Decrypt",
+    sid     = "DenyObjectDataPlaneExceptState"
+    effect  = "Deny"
+    actions = ["s3:GetObject", "s3:GetObjectVersion"]
+    not_resources = [
+      "arn:aws:s3:::reflective-opentofu-state/*",
     ]
+  }
+
+  statement {
+    sid       = "DenySecretAndKeyMaterial"
+    effect    = "Deny"
+    actions   = ["secretsmanager:GetSecretValue", "kms:Decrypt"]
     resources = ["*"]
   }
 }
@@ -211,6 +224,33 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       variable = "iam:PassedToService"
       values   = ["ec2.amazonaws.com", "states.amazonaws.com", "batchoperations.s3.amazonaws.com"]
     }
+  }
+
+  # The cloud-hub-backup-* resource scope above still matches both CI roles
+  # themselves, so without this Deny ci_apply could attach or put a policy on
+  # its own role (or ci_plan's) and gain arbitrary privileges within the same
+  # session. Both roles are created and managed only by this bootstrap
+  # module, applied by an administrator -- CI itself never needs to modify
+  # them. This closes that path while leaving ci_apply free to manage the
+  # project's other operational roles (the runner and cleanup roles a later
+  # task creates), since those aren't named cloud-hub-backup-ci-apply or
+  # cloud-hub-backup-ci-plan.
+  statement {
+    sid    = "DenySelfModificationOfCIRoles"
+    effect = "Deny"
+    actions = [
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:DeleteRole",
+      "iam:CreateRole",
+    ]
+    resources = [
+      "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-ci-apply",
+      "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-ci-plan",
+    ]
   }
 
   # Never allow CI to weaken the archive's immutability. Scoped to the

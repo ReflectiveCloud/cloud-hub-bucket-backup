@@ -109,3 +109,59 @@ run "plan_role_is_read_only" {
     error_message = "the PR plan role must be read-only"
   }
 }
+
+run "ci_role_policies_have_no_privilege_escalation_paths" {
+  command = plan
+
+  # Every module with an S3 backend needs `tofu plan` to read its own state
+  # object from reflective-opentofu-state, and an explicit Deny always wins
+  # over the AWS-managed ReadOnlyAccess Allow that supplies it. Selecting the
+  # statement by its unique Sid, then indexing [0], means a dropped
+  # NotResource -- or the whole statement being dropped -- errors here
+  # (index out of range) instead of the assertion passing vacuously.
+  # try() around the Sid lookup is only there because most statements in
+  # these documents have no sid at all (raw s.Sid errors on those, since the
+  # decoded object simply lacks the key) -- it does not soften the check
+  # itself. The [0] index below still errors, unmasked, if no statement in
+  # the document has this exact Sid.
+  assert {
+    condition = contains(
+      flatten([[
+        for s in jsondecode(data.aws_iam_policy_document.ci_plan_deny_dataplane.json).Statement :
+        s.NotResource if try(s.Sid, "") == "DenyObjectDataPlaneExceptState"
+      ][0]]),
+      "arn:aws:s3:::reflective-opentofu-state/*"
+    )
+    error_message = "the object-read deny must carve out the state bucket via NotResource"
+  }
+
+  # ci_apply's cloud-hub-backup-* IAM resource scope also matches its own
+  # role name (and ci_plan's), so without an explicit self-modification Deny
+  # it could attach or put a policy on either CI role and escalate to
+  # arbitrary privileges within the same session. Same Sid-and-index
+  # technique as above: a dropped statement errors rather than passing.
+  assert {
+    condition = alltrue([
+      for role_arn in [
+        "arn:aws:iam::123456789012:role/cloud-hub-backup-ci-apply",
+        "arn:aws:iam::123456789012:role/cloud-hub-backup-ci-plan",
+      ] :
+      contains([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.Resource if try(s.Sid, "") == "DenySelfModificationOfCIRoles"
+      ][0], role_arn)
+    ])
+    error_message = "ci_apply must be denied from modifying either CI role's trust or permissions"
+  }
+
+  assert {
+    condition = alltrue([
+      for action in ["iam:PutRolePolicy", "iam:AttachRolePolicy"] :
+      contains([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.Action if try(s.Sid, "") == "DenySelfModificationOfCIRoles"
+      ][0], action)
+    ])
+    error_message = "the CI-role self-modification deny must cover iam:PutRolePolicy and iam:AttachRolePolicy"
+  }
+}
