@@ -106,13 +106,20 @@ resource "aws_iam_role_policy" "ci_plan_state" {
 # would break `plan` for every module with an S3 backend. Secrets Manager and
 # KMS have no equivalent legitimate-read requirement for a plan role, so that
 # statement keeps its unqualified resources = ["*"].
+#
+# The carve-out is scoped to this project's own key prefix, not the whole
+# bucket: reflective-opentofu-state is shared across projects, each under its
+# own prefix, and a bucket-wide carve-out would let a pull-request build on
+# this public repo read every other project's tfstate too -- state files
+# routinely contain resource attributes that were never meant to be public.
+# Matches the prefix ci_plan_state's lockfile Allow already uses below.
 data "aws_iam_policy_document" "ci_plan_deny_dataplane" {
   statement {
     sid     = "DenyObjectDataPlaneExceptState"
     effect  = "Deny"
     actions = ["s3:GetObject", "s3:GetObjectVersion"]
     not_resources = [
-      "arn:aws:s3:::reflective-opentofu-state/*",
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*",
     ]
   }
 
@@ -251,6 +258,34 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-ci-apply",
       "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-ci-plan",
     ]
+  }
+
+  # DenySelfModificationOfCIRoles stops ci_apply from touching the two CI
+  # roles, but it can still manage *other* cloud-hub-backup-* roles (the
+  # runner and cleanup roles a later task creates) -- and nothing so far
+  # constrains which policy ARN may be attached to those. Without this,
+  # ci_apply could create e.g. cloud-hub-backup-shadow (matches the naming
+  # scope), attach AWS-managed AdministratorAccess to it, then iam:PassRole
+  # it to ec2/states/batchoperations.s3 once this project's next task grants
+  # ci_apply ec2:RunInstances / states:StartExecution / s3control:CreateJob --
+  # a privilege-escalation triad that is inert only until those actions
+  # exist. ArnNotLike makes this a Deny-based allowlist: the Deny fires
+  # (blocking the attach) whenever the policy ARN does NOT match this
+  # project's own customer-managed-policy naming convention, so every
+  # AWS-managed policy -- AdministratorAccess included, since its ARN lives
+  # under aws:policy/, not this account's policy/ path -- is blocked, while
+  # this project's own policies remain attachable.
+  statement {
+    sid       = "DenyAttachingPoliciesOutsideProject"
+    effect    = "Deny"
+    actions   = ["iam:AttachRolePolicy"]
+    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
+
+    condition {
+      test     = "ArnNotLike"
+      variable = "iam:PolicyARN"
+      values   = ["arn:aws:iam::${var.account_id}:policy/cloud-hub-backup-*"]
+    }
   }
 
   # Never allow CI to weaken the archive's immutability. Scoped to the

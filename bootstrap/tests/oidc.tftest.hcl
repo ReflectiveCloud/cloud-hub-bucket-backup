@@ -124,15 +124,20 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
   # decoded object simply lacks the key) -- it does not soften the check
   # itself. The [0] index below still errors, unmasked, if no statement in
   # the document has this exact Sid.
+  #
+  # The expected value is scoped to this project's own key prefix, not the
+  # whole bucket: reflective-opentofu-state is shared across projects, and a
+  # bucket-wide carve-out would let a pull-request build on this public repo
+  # read every other project's tfstate.
   assert {
     condition = contains(
       flatten([[
         for s in jsondecode(data.aws_iam_policy_document.ci_plan_deny_dataplane.json).Statement :
         s.NotResource if try(s.Sid, "") == "DenyObjectDataPlaneExceptState"
       ][0]]),
-      "arn:aws:s3:::reflective-opentofu-state/*"
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*"
     )
-    error_message = "the object-read deny must carve out the state bucket via NotResource"
+    error_message = "the object-read deny must carve out only this project's prefix of the state bucket via NotResource"
   }
 
   # ci_apply's cloud-hub-backup-* IAM resource scope also matches its own
@@ -154,14 +159,41 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
     error_message = "ci_apply must be denied from modifying either CI role's trust or permissions"
   }
 
+  # Full-set comparison, not a subset check: asserting only PutRolePolicy and
+  # AttachRolePolicy would let a regression silently drop
+  # UpdateAssumeRolePolicy -- the most dangerous of the seven, since rewriting
+  # a role's own trust policy lets it be assumed by anyone. toset() makes the
+  # comparison order-independent; any action added or removed fails this.
   assert {
-    condition = alltrue([
-      for action in ["iam:PutRolePolicy", "iam:AttachRolePolicy"] :
-      contains([
-        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
-        s.Action if try(s.Sid, "") == "DenySelfModificationOfCIRoles"
-      ][0], action)
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenySelfModificationOfCIRoles"
+      ][0]) == toset([
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:DeleteRole",
+      "iam:CreateRole",
     ])
-    error_message = "the CI-role self-modification deny must cover iam:PutRolePolicy and iam:AttachRolePolicy"
+    error_message = "the CI-role self-modification deny must cover exactly these seven actions, no more, no fewer"
+  }
+
+  # ci_apply can still manage the project's *other* cloud-hub-backup-* roles
+  # (the runner and cleanup roles a later task creates), and nothing before
+  # this statement constrained which policy ARN may be attached to those --
+  # AdministratorAccess included. Once a later task grants ci_apply
+  # ec2:RunInstances / states:StartExecution / s3control:CreateJob, the triad
+  # of create-role + attach-any-policy + iam:PassRole becomes a live
+  # escalation path, not just a theoretical one. This asserts the ArnNotLike
+  # allowlist condition is present and pinned to this project's own
+  # customer-managed-policy naming convention.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.ArnNotLike["iam:PolicyARN"] if try(s.Sid, "") == "DenyAttachingPoliciesOutsideProject"
+    ][0] == "arn:aws:iam::123456789012:policy/cloud-hub-backup-*"
+    error_message = "attaching a policy to a cloud-hub-backup-* role must be denied unless the policy ARN matches this project's own naming convention"
   }
 }
