@@ -43,6 +43,18 @@ variable "archive_bucket_name" {
     operator who has to pick a different name must change it in BOTH roots.
   EOT
   default     = "reflective-cloud-hub-archive"
+
+  validation {
+    # A real S3 bucket name check, not just a length floor: 3-63 characters,
+    # lowercase letters, digits, hyphens and dots only, starting and ending
+    # alphanumeric. An empty string -- what GitHub Actions produces for an
+    # UNSET vars.* reference, which then OVERRIDES this default rather than
+    # falling back to it -- fails this same regex, so the likely real-world
+    # trigger is named explicitly in the error below rather than left for
+    # whoever hits it to reverse-engineer.
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.archive_bucket_name))
+    error_message = "archive_bucket_name must be a valid S3 bucket name: 3-63 characters, lowercase letters, digits, hyphens and dots only, starting and ending with a letter or digit. An empty value here almost always means the ARCHIVE_BUCKET_NAME repository variable is unset in GitHub Actions -- an unset vars.* expands to \"\", which OVERRIDES this variable's default instead of falling back to it."
+  }
 }
 
 variable "enable_chatbot" {

@@ -119,9 +119,14 @@ Both workflows read every input from repository **variables** (Settings →
 Secrets and variables → Actions → Variables). None of these is a secret.
 
 Set all of them in one sitting. A missing variable does not fail closed: it
-expands to the empty string, so the run either dies on a validation rule or —
-worse, for `ARCHIVE_BUCKET_NAME` — silently falls back to a default and plans
-against the wrong bucket. Missing any of these makes the first CI run red.
+expands to the empty string. For `ARCHIVE_BUCKET_NAME` specifically, an empty
+`TF_VAR_archive_bucket_name` **overrides** the variable's default rather than
+falling back to it — it does not "silently fall back," it silently targets a
+bucket named `""`, which would have rendered a REPLACE of the Object Lock
+archive bucket. `envs/prod/variables.tf` and `bootstrap/variables.tf` both now
+carry a `validation` block that rejects an empty (or otherwise invalid)
+`archive_bucket_name`, so a missing `ARCHIVE_BUCKET_NAME` fails the plan
+loudly instead. Missing any of these makes the first CI run red.
 
 | Variable | Value | Used by |
 | --- | --- | --- |
@@ -136,11 +141,17 @@ against the wrong bucket. Missing any of these makes the first CI run red.
 `ARCHIVE_BUCKET_NAME` is the third place this one value is written down —
 bootstrap's `-var` in step 2, `envs/prod/terraform.tfvars` in step 5, and this
 variable — and nothing checks that the three agree. `terraform.tfvars` is
-gitignored, so CI never sees step 5's copy; if this variable is unset, CI uses
-the default in `envs/prod/variables.tf` instead. An operator who had to pick a
-different globally-unique name and set it only in `terraform.tfvars` therefore
-gets an administrator applying bucket A while CI plans bucket B **against the
-same state** — a plan that reads as a *replace* of an Object Lock bucket. Set
+gitignored, so CI never sees step 5's copy; if this variable is unset, GitHub
+expands it to an empty string, which **overrides** `envs/prod/variables.tf`'s
+default rather than falling back to it — CI does not quietly plan against the
+default bucket. An operator who had to pick a different globally-unique name
+and set it only in `terraform.tfvars`, or who simply forgets to set this
+repository variable, therefore risks CI planning against `""` **against the
+same state** an administrator applied a real bucket name to — a plan that
+reads as a *replace* of an Object Lock bucket. The `validation` block on
+`archive_bucket_name` in both `bootstrap/variables.tf` and
+`envs/prod/variables.tf` now rejects an empty or malformed value outright, so
+this fails the plan with a clear error instead of rendering that replace. Set
 this variable from the same value every time.
 
 Leave `ALERT_EMAIL` unset rather than blank-but-present if you are not using

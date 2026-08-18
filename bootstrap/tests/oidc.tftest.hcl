@@ -110,6 +110,41 @@ run "plan_role_is_read_only" {
   }
 }
 
+# GitHub Actions expands an UNSET vars.ARCHIVE_BUCKET_NAME to the empty
+# string, and an empty TF_VAR_archive_bucket_name OVERRIDES this variable's
+# default rather than falling back to it (verified against tofu, not
+# assumed). Left unguarded, that empty string flows into
+# envs/prod/main.tf's local.log_bucket_name as "-logs" (an invalid S3 name,
+# so an apply dies at the log bucket) and, worse, renders a REPLACE of the
+# COMPLIANCE Object Lock archive bucket in the PR plan job -- an approvable,
+# irreversible diff. This run proves the validation block on
+# archive_bucket_name actually fires on that exact input, rather than just
+# existing in the source. envs/prod/variables.tf carries the identical
+# condition and error_message; there is no test scaffolding for envs/prod
+# (no tests/ directory, and it has a real S3 backend), so this run is the
+# one place both copies of the regex are exercised.
+run "archive_bucket_name_validation_rejects_an_empty_value" {
+  command = plan
+
+  variables {
+    archive_bucket_name = ""
+  }
+
+  expect_failures = [var.archive_bucket_name]
+}
+
+# A non-empty but still-invalid name (uppercase, here) must also fail --
+# this is a real S3 bucket name check, not merely a not-empty check.
+run "archive_bucket_name_validation_rejects_an_invalid_name" {
+  command = plan
+
+  variables {
+    archive_bucket_name = "Invalid_Bucket_Name"
+  }
+
+  expect_failures = [var.archive_bucket_name]
+}
+
 run "ci_role_policies_have_no_privilege_escalation_paths" {
   command = plan
 

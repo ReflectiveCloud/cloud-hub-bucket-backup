@@ -33,11 +33,17 @@ jobs:
           TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
           # Must be set, and must match the value bootstrap was applied with.
-          # terraform.tfvars is gitignored, so an unset variable silently falls
-          # back to the default in envs/prod/variables.tf -- and if the
-          # operator had to pick a different globally-unique name, this apply
-          # would then try to REPLACE the archive bucket. See the same note in
-          # ci.yml's plan job and step 3 of docs/bootstrap.md.
+          # terraform.tfvars is gitignored, so this repository variable is
+          # the only source CI has. If ARCHIVE_BUCKET_NAME is unset, GitHub
+          # expands vars.ARCHIVE_BUCKET_NAME to an empty string -- and an
+          # empty TF_VAR_ OVERRIDES the variable's default rather than
+          # falling back to it, so this apply would NOT quietly target the
+          # default bucket. Left unguarded, that empty string would have
+          # tried to REPLACE the archive bucket. envs/prod/variables.tf's
+          # validation block now rejects an empty (or otherwise invalid)
+          # archive_bucket_name outright, so this fails loudly instead. See
+          # the same note in ci.yml's plan job and step 3 of
+          # docs/bootstrap.md.
           TF_VAR_archive_bucket_name: ${{ vars.ARCHIVE_BUCKET_NAME }}
           TF_VAR_slack_workspace_id: ${{ vars.SLACK_WORKSPACE_ID }}
           TF_VAR_slack_channel_id: ${{ vars.SLACK_CHANNEL_ID }}
