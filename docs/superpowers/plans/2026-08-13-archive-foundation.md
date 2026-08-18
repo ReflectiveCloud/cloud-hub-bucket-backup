@@ -1524,10 +1524,11 @@ run "log_bucket_is_private_and_encrypted" {
   }
 
   assert {
-    condition = (
-      aws_s3_bucket_server_side_encryption_configuration.logs.rule[0]
-      .apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
-    )
+    # `rule` is a SET on this resource, so iterate rather than index.
+    condition = anytrue([
+      for r in aws_s3_bucket_server_side_encryption_configuration.logs.rule :
+      r.apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
+    ])
     error_message = "log bucket must use SSE-S3"
   }
 }
@@ -1900,18 +1901,21 @@ run "private_encrypted_and_owner_enforced" {
   }
 
   assert {
-    condition = (
-      aws_s3_bucket_server_side_encryption_configuration.archive.rule[0]
-      .apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
-    )
+    # `rule` on this resource is a SET, not a list, so it cannot be indexed
+    # with `.rule[0]`. Confirmed against `tofu providers schema -json` while
+    # implementing the log-bucket module, where the indexed form failed.
+    condition = anytrue([
+      for r in aws_s3_bucket_server_side_encryption_configuration.archive.rule :
+      r.apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
+    ])
     error_message = "archive must use SSE-S3, not KMS (spec 4)"
   }
 
   assert {
-    condition = (
-      aws_s3_bucket_server_side_encryption_configuration.archive.rule[0]
-      .bucket_key_enabled == true
-    )
+    condition = anytrue([
+      for r in aws_s3_bucket_server_side_encryption_configuration.archive.rule :
+      r.bucket_key_enabled == true
+    ])
     error_message = "bucket keys must be enabled to reduce per-request cost"
   }
 
