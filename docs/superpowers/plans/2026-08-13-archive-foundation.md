@@ -619,6 +619,41 @@ run "plan_role_is_read_only" {
   }
 }
 
+# GitHub Actions expands an UNSET vars.ARCHIVE_BUCKET_NAME to the empty
+# string, and an empty TF_VAR_archive_bucket_name OVERRIDES this variable's
+# default rather than falling back to it (verified against tofu, not
+# assumed). Left unguarded, that empty string flows into
+# envs/prod/main.tf's local.log_bucket_name as "-logs" (an invalid S3 name,
+# so an apply dies at the log bucket) and, worse, renders a REPLACE of the
+# COMPLIANCE Object Lock archive bucket in the PR plan job -- an approvable,
+# irreversible diff. This run proves the validation block on
+# archive_bucket_name actually fires on that exact input, rather than just
+# existing in the source. envs/prod/variables.tf carries the identical
+# condition and error_message; there is no test scaffolding for envs/prod
+# (no tests/ directory, and it has a real S3 backend), so this run is the
+# one place both copies of the regex are exercised.
+run "archive_bucket_name_validation_rejects_an_empty_value" {
+  command = plan
+
+  variables {
+    archive_bucket_name = ""
+  }
+
+  expect_failures = [var.archive_bucket_name]
+}
+
+# A non-empty but still-invalid name (uppercase, here) must also fail --
+# this is a real S3 bucket name check, not merely a not-empty check.
+run "archive_bucket_name_validation_rejects_an_invalid_name" {
+  command = plan
+
+  variables {
+    archive_bucket_name = "Invalid_Bucket_Name"
+  }
+
+  expect_failures = [var.archive_bucket_name]
+}
+
 run "ci_role_policies_have_no_privilege_escalation_paths" {
   command = plan
 
@@ -1155,6 +1190,18 @@ variable "archive_bucket_name" {
     operator who has to pick a different name must change it in BOTH roots.
   EOT
   default     = "reflective-cloud-hub-archive"
+
+  validation {
+    # A real S3 bucket name check, not just a length floor: 3-63 characters,
+    # lowercase letters, digits, hyphens and dots only, starting and ending
+    # alphanumeric. An empty string -- what GitHub Actions produces for an
+    # UNSET vars.* reference, which then OVERRIDES this default rather than
+    # falling back to it -- fails this same regex, so the likely real-world
+    # trigger is named explicitly in the error below rather than left for
+    # whoever hits it to reverse-engineer.
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.archive_bucket_name))
+    error_message = "archive_bucket_name must be a valid S3 bucket name: 3-63 characters, lowercase letters, digits, hyphens and dots only, starting and ending with a letter or digit. An empty value here almost always means the ARCHIVE_BUCKET_NAME repository variable is unset in GitHub Actions -- an unset vars.* expands to \"\", which OVERRIDES this variable's default instead of falling back to it."
+  }
 }
 
 variable "enable_chatbot" {
@@ -1954,7 +2001,7 @@ output "chatbot_role_arn" {
 cd bootstrap && tofu init && tofu test
 ```
 
-Expected: `Success! 8 passed, 0 failed.`
+Expected: `Success! 10 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the wildcard guard actually fires**
 
@@ -1970,7 +2017,7 @@ Expected: FAIL on **two** assertions — `apply role subject must be exactly the
 cd bootstrap && tofu test
 ```
 
-Expected: back to `Success! 8 passed`.
+Expected: back to `Success! 10 passed`.
 
 - [ ] **Step 6: Commit**
 
@@ -2676,7 +2723,7 @@ output "snapshot_prefix" {
 cd modules/archive-bucket && tofu init && tofu test
 ```
 
-Expected: `Success! 8 passed, 0 failed.`
+Expected: `Success! 10 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the no-default-retention guard fires**
 
@@ -3595,7 +3642,7 @@ output "alert_topic_arn" {
 cd modules/observability && tofu init && tofu test
 ```
 
-Expected: `Success! 8 passed, 0 failed.`
+Expected: `Success! 10 passed, 0 failed.`
 
 - [ ] **Step 5: Commit**
 
@@ -3677,6 +3724,18 @@ variable "archive_bucket_name" {
   type        = string
   description = "Globally unique name for the archive bucket."
   default     = "reflective-cloud-hub-archive"
+
+  validation {
+    # A real S3 bucket name check, not just a length floor: 3-63 characters,
+    # lowercase letters, digits, hyphens and dots only, starting and ending
+    # alphanumeric. An empty string -- what GitHub Actions produces for an
+    # UNSET vars.* reference, which then OVERRIDES this default rather than
+    # falling back to it -- fails this same regex, so the likely real-world
+    # trigger is named explicitly in the error below rather than left for
+    # whoever hits it to reverse-engineer.
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.archive_bucket_name))
+    error_message = "archive_bucket_name must be a valid S3 bucket name: 3-63 characters, lowercase letters, digits, hyphens and dots only, starting and ending with a letter or digit. An empty value here almost always means the ARCHIVE_BUCKET_NAME repository variable is unset in GitHub Actions -- an unset vars.* expands to \"\", which OVERRIDES this variable's default instead of falling back to it."
+  }
 }
 
 variable "alert_email" {
@@ -3972,9 +4031,14 @@ Both workflows read every input from repository **variables** (Settings →
 Secrets and variables → Actions → Variables). None of these is a secret.
 
 Set all of them in one sitting. A missing variable does not fail closed: it
-expands to the empty string, so the run either dies on a validation rule or —
-worse, for `ARCHIVE_BUCKET_NAME` — silently falls back to a default and plans
-against the wrong bucket. Missing any of these makes the first CI run red.
+expands to the empty string. For `ARCHIVE_BUCKET_NAME` specifically, an empty
+`TF_VAR_archive_bucket_name` **overrides** the variable's default rather than
+falling back to it — it does not "silently fall back," it silently targets a
+bucket named `""`, which would have rendered a REPLACE of the Object Lock
+archive bucket. `envs/prod/variables.tf` and `bootstrap/variables.tf` both now
+carry a `validation` block that rejects an empty (or otherwise invalid)
+`archive_bucket_name`, so a missing `ARCHIVE_BUCKET_NAME` fails the plan
+loudly instead. Missing any of these makes the first CI run red.
 
 | Variable | Value | Used by |
 | --- | --- | --- |
@@ -3989,11 +4053,17 @@ against the wrong bucket. Missing any of these makes the first CI run red.
 `ARCHIVE_BUCKET_NAME` is the third place this one value is written down —
 bootstrap's `-var` in step 2, `envs/prod/terraform.tfvars` in step 5, and this
 variable — and nothing checks that the three agree. `terraform.tfvars` is
-gitignored, so CI never sees step 5's copy; if this variable is unset, CI uses
-the default in `envs/prod/variables.tf` instead. An operator who had to pick a
-different globally-unique name and set it only in `terraform.tfvars` therefore
-gets an administrator applying bucket A while CI plans bucket B **against the
-same state** — a plan that reads as a *replace* of an Object Lock bucket. Set
+gitignored, so CI never sees step 5's copy; if this variable is unset, GitHub
+expands it to an empty string, which **overrides** `envs/prod/variables.tf`'s
+default rather than falling back to it — CI does not quietly plan against the
+default bucket. An operator who had to pick a different globally-unique name
+and set it only in `terraform.tfvars`, or who simply forgets to set this
+repository variable, therefore risks CI planning against `""` **against the
+same state** an administrator applied a real bucket name to — a plan that
+reads as a *replace* of an Object Lock bucket. The `validation` block on
+`archive_bucket_name` in both `bootstrap/variables.tf` and
+`envs/prod/variables.tf` now rejects an empty or malformed value outright, so
+this fails the plan with a clear error instead of rendering that replace. Set
 this variable from the same value every time.
 
 Leave `ALERT_EMAIL` unset rather than blank-but-present if you are not using
@@ -4368,15 +4438,20 @@ jobs:
         env:
           TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
-          # envs/prod/terraform.tfvars is gitignored, so without this CI falls
-          # back to the default in envs/prod/variables.tf. S3 bucket names are
-          # globally unique and docs/bootstrap.md warns the operator may be
-          # forced to change it -- in which case the administrator applies
-          # bucket A while CI plans bucket B against the same state, and the
-          # plan reads as a REPLACE of an Object Lock bucket holding ~51 TB.
-          # This is the third place the value is coupled (bootstrap's copy,
-          # envs/prod's copy, and here); set ARCHIVE_BUCKET_NAME as a
-          # repository variable so all three agree from one source.
+          # envs/prod/terraform.tfvars is gitignored, so this repository
+          # variable is the only source CI has. If ARCHIVE_BUCKET_NAME is
+          # unset, GitHub expands vars.ARCHIVE_BUCKET_NAME to an empty string
+          # -- and an empty TF_VAR_ OVERRIDES the variable's default rather
+          # than falling back to it, so this does NOT quietly plan against
+          # the default bucket. Left unguarded, that empty string would have
+          # rendered a REPLACE of the Object Lock archive bucket holding ~51
+          # TB, the single most dangerous diff this project can produce.
+          # envs/prod/variables.tf's validation block now rejects an empty
+          # (or otherwise invalid) archive_bucket_name outright, so this
+          # fails loudly here instead. This is the third place the value is
+          # coupled (bootstrap's copy, envs/prod's copy, and here); set
+          # ARCHIVE_BUCKET_NAME as a repository variable so all three agree
+          # from one source.
           TF_VAR_archive_bucket_name: ${{ vars.ARCHIVE_BUCKET_NAME }}
           # Slack is this project's primary alert channel and alert_email is
           # optional (see modules/observability's precondition on
@@ -4450,11 +4525,17 @@ jobs:
           TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
           # Must be set, and must match the value bootstrap was applied with.
-          # terraform.tfvars is gitignored, so an unset variable silently falls
-          # back to the default in envs/prod/variables.tf -- and if the
-          # operator had to pick a different globally-unique name, this apply
-          # would then try to REPLACE the archive bucket. See the same note in
-          # ci.yml's plan job and step 3 of docs/bootstrap.md.
+          # terraform.tfvars is gitignored, so this repository variable is
+          # the only source CI has. If ARCHIVE_BUCKET_NAME is unset, GitHub
+          # expands vars.ARCHIVE_BUCKET_NAME to an empty string -- and an
+          # empty TF_VAR_ OVERRIDES the variable's default rather than
+          # falling back to it, so this apply would NOT quietly target the
+          # default bucket. Left unguarded, that empty string would have
+          # tried to REPLACE the archive bucket. envs/prod/variables.tf's
+          # validation block now rejects an empty (or otherwise invalid)
+          # archive_bucket_name outright, so this fails loudly instead. See
+          # the same note in ci.yml's plan job and step 3 of
+          # docs/bootstrap.md.
           TF_VAR_archive_bucket_name: ${{ vars.ARCHIVE_BUCKET_NAME }}
           TF_VAR_slack_workspace_id: ${{ vars.SLACK_WORKSPACE_ID }}
           TF_VAR_slack_channel_id: ${{ vars.SLACK_CHANNEL_ID }}
