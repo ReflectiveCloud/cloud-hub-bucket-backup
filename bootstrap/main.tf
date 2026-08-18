@@ -321,11 +321,33 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # log bucket legitimately needs s3:PutLifecycleConfiguration, and tofu
   # needs s3:PutBucketPolicy account-wide to manage the archive's policy at
   # all, so neither of those can be denied globally.
+  #
+  # s3:PutBucketVersioning IS DELIBERATELY ABSENT -- DO NOT "TIGHTEN" IT BACK IN.
+  #
+  # It looks like it belongs here and it does not. Two reasons, and the first
+  # one is a build break, not a preference:
+  #
+  #   1. It makes the archive module unappliable. A later task in this plan
+  #      declares aws_s3_bucket_versioning.archive, and Object Lock requires
+  #      versioning -- aws_s3_bucket.archive sets object_lock_enabled = true at
+  #      CreateBucket, which S3 only accepts on a versioned bucket. Denying the
+  #      action means ci_apply cannot create the archive bucket at all. The
+  #      failure is a mid-apply AccessDenied on a module that passes its own
+  #      tests, so it will not be obvious where it came from.
+  #   2. It protected nothing. S3 itself refuses to suspend versioning on a
+  #      bucket with Object Lock enabled. The guarantee this Deny appeared to
+  #      add was already enforced one layer down, by the service.
+  #
+  # So it cost the build and bought nothing. The other three stay: the plan
+  # deliberately creates neither an object-lock configuration nor a lifecycle
+  # rule on the archive bucket (both are declared with count = 0 precisely so
+  # their absence is testable), and BypassGovernanceRetention is never
+  # legitimate from CI.
   statement {
+    sid    = "DenyArchiveImmutabilityWeakening"
     effect = "Deny"
     actions = [
       "s3:BypassGovernanceRetention",
-      "s3:PutBucketVersioning",
       "s3:PutBucketObjectLockConfiguration",
       "s3:PutLifecycleConfiguration",
     ]

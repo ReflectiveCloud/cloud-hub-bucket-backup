@@ -382,3 +382,43 @@ run "ci_apply_is_bounded_to_this_project" {
     error_message = "SNS access must be bounded to this project's alert topic and its subscriptions"
   }
 }
+
+run "archive_immutability_deny_does_not_block_bucket_creation" {
+  command = plan
+
+  # This Deny protects the archive's immutability, but it sits directly on the
+  # path that CREATES the archive. A later task declares
+  # aws_s3_bucket_versioning.archive, and object_lock_enabled = true at
+  # CreateBucket requires a versioned bucket, so denying
+  # s3:PutBucketVersioning here stops ci_apply from building the archive
+  # bucket at all -- a mid-apply AccessDenied on a module whose own tests
+  # pass, which is a miserable thing to diagnose. S3 already refuses to
+  # suspend versioning on an Object Lock bucket, so the Deny bought nothing
+  # for that cost.
+  #
+  # Set equality rather than a subset check, so this fails in both
+  # directions: re-adding s3:PutBucketVersioning breaks the build and fails
+  # here, and dropping one of the three real protections also fails here.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
+      ][0]])) == toset([
+      "s3:BypassGovernanceRetention",
+      "s3:PutBucketObjectLockConfiguration",
+      "s3:PutLifecycleConfiguration",
+    ])
+    error_message = "the archive immutability deny must cover exactly BypassGovernanceRetention, PutBucketObjectLockConfiguration and PutLifecycleConfiguration"
+  }
+
+  # Subsumed by the set equality above, kept for the diagnostic: this names
+  # the one action and the reason, so whoever re-adds it reads why rather than
+  # just seeing a set mismatch.
+  assert {
+    condition = !contains(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
+    ][0]]), "s3:PutBucketVersioning")
+    error_message = "s3:PutBucketVersioning must stay out of this deny: Object Lock requires versioning, so denying it makes the archive bucket uncreatable, and S3 already refuses to suspend versioning on an Object Lock bucket"
+  }
+}
