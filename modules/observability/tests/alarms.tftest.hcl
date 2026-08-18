@@ -1,0 +1,92 @@
+# Real provider, deliberately not mock_provider.
+#
+# mock_provider fakes data-source outputs: a policy document's `json` comes
+# back as a random string like "rFE6Ce1A", so every policy assertion fails.
+# A real provider computes aws_iam_policy_document client-side with no API
+# call, so the JSON is genuine. Static dummy keys plus the three skips stop
+# the provider contacting AWS at configure time.
+#
+# Verified: passes with an empty HOME and no AWS_* environment variables.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
+
+variables {
+  archive_bucket_id = "example-cloud-hub-archive"
+  alert_email       = "alerts@example.org"
+}
+
+run "empty_archive_alarm_is_correct" {
+  command = plan
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.metric_name == "NumberOfObjects"
+    error_message = "empty-archive alarm must watch NumberOfObjects"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.comparison_operator == "LessThanThreshold"
+    error_message = "alarm must fire when the object count falls below the threshold"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.threshold == 1
+    error_message = "an archive with fewer than 1 object is empty"
+  }
+
+  # S3 daily storage metrics arrive once per day, so the period must be a day.
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.period == 86400
+    error_message = "S3 storage metrics are daily; period must be 86400"
+  }
+
+  # Missing data must alarm. Treating it as ignore would hide a bucket that
+  # has stopped reporting entirely.
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.archive_empty.treat_missing_data == "breaching"
+    error_message = "missing data must be treated as breaching, not ignored"
+  }
+}
+
+run "alarm_notifies_the_topic" {
+  command = plan
+
+  # aws_sns_topic.alerts.arn cannot be known until apply. The AWS provider
+  # SDK marks a whole TypeSet attribute (alarm_actions here) as unknown the
+  # instant any one element is unknown, so length() has nothing to evaluate
+  # against a real, un-applied topic. override_resource (not mock_provider)
+  # supplies a concrete ARN for this one resource so the assertion is
+  # evaluable, while the alarm itself and every other resource in the plan
+  # still go through the real, un-mocked provider.
+  override_resource {
+    target = aws_sns_topic.alerts
+    values = {
+      arn = "arn:aws:sns:us-west-2:123456789012:cloud-hub-backup-alerts"
+    }
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.archive_empty.alarm_actions) == 1
+    error_message = "alarm must publish to the alert topic"
+  }
+
+  assert {
+    condition     = aws_sns_topic_subscription.email[0].protocol == "email"
+    error_message = "an email subscription is the credential-free notification path"
+  }
+}
+
+run "chatbot_is_optional" {
+  command = plan
+
+  # Slack IDs are unset here, so no Chatbot resource should be planned.
+  assert {
+    condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 0
+    error_message = "Chatbot must only be created when Slack IDs are supplied"
+  }
+}
