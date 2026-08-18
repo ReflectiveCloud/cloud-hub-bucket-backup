@@ -196,4 +196,73 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
     ][0] == "arn:aws:iam::123456789012:policy/cloud-hub-backup-*"
     error_message = "attaching a policy to a cloud-hub-backup-* role must be denied unless the policy ARN matches this project's own naming convention"
   }
+
+  # --- bootstrap owns all IAM: ci_apply must hold no IAM write action -------
+  #
+  # The two Deny statements asserted above were each written to neutralise one
+  # escalation route while ci_apply still held IAM write actions. Narrowing
+  # could never finish the job: a Deny keyed on iam:PolicyARN cannot gate
+  # iam:PutRolePolicy, because an inline policy has no ARN. The mechanism, not
+  # the symptom, is that CI could author a role's permissions at all.
+  #
+  # These three assertions enumerate every action of every Allow statement in
+  # the decoded document, so they fail on ANY re-introduced write action --
+  # including one nobody thought to name here -- rather than on a single
+  # hardcoded string.
+
+  # The load-bearing one: the set of iam:-prefixed actions granted across all
+  # Allow statements must be EXACTLY these five. Equality, not a subset check,
+  # so it fails both ways -- a re-added iam:CreateRole fails it, and so does an
+  # extraction that silently matched nothing (an empty set is not equal to the
+  # five), which is what keeps the enumeration below from being vacuous.
+  assert {
+    condition = toset([
+      for a in flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([s.Action]) if s.Effect == "Allow"
+      ]) : a if startswith(a, "iam:")
+      ]) == toset([
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:PassRole",
+    ])
+    error_message = "ci_apply may Allow only the four read-only IAM actions plus the conditioned iam:PassRole -- bootstrap owns all IAM, CI never mints or mutates a role"
+  }
+
+  # The same rule stated as a denylist of the seven write actions that were
+  # removed, so a regression names the offending action in the diff rather
+  # than only reporting a set mismatch.
+  assert {
+    condition = length(setintersection(
+      toset(flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([s.Action]) if s.Effect == "Allow"
+      ])),
+      toset([
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:TagRole",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+      ])
+    )) == 0
+    error_message = "no Allow statement in ci_apply may grant an IAM role-mutation action; the operational roles belong in bootstrap/main.tf, not in a CI-applied module"
+  }
+
+  # A bare "*" action would grant every IAM write without the string "iam:"
+  # appearing anywhere, slipping past both assertions above.
+  assert {
+    condition = !contains(
+      flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([s.Action]) if s.Effect == "Allow"
+      ]),
+      "*"
+    )
+    error_message = "no Allow statement in ci_apply may grant the bare wildcard action"
+  }
 }

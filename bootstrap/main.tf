@@ -193,23 +193,27 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     resources = ["*"]
   }
 
-  # IAM actions are their own statement, scoped to roles this project owns.
-  # An unscoped iam:AttachRolePolicy/iam:PutRolePolicy is a one-call privilege
-  # escalation on a public-repo CI role: attach AdministratorAccess to any
-  # role in the account, and the next API call in the same session has admin.
-  # Restricting the resource to the cloud-hub-backup-* naming prefix confines
-  # that power to roles this project itself manages.
+  # IAM: read-only, and nothing else.
+  #
+  # Three earlier rounds tried to make CI's IAM *write* access safe by
+  # narrowing it -- scoping the resource to cloud-hub-backup-*, denying
+  # self-modification of the two CI roles, then denying attachment of policies
+  # outside this project's naming convention. Each closed a symptom and left
+  # the mechanism intact. The last route open was inline policies: a Deny that
+  # gates iam:AttachRolePolicy on iam:PolicyARN cannot gate iam:PutRolePolicy,
+  # because an inline policy has no ARN to match. ci_apply could therefore
+  # create cloud-hub-backup-shadow, PutRolePolicy an inline
+  # {"Action":"*","Resource":"*"} onto it, and iam:PassRole it to
+  # ec2/states/batchoperations.s3 -- services the next plan grants ci_apply the
+  # ability to invoke.
+  #
+  # The decision instead: bootstrap owns all IAM; CI never mints or mutates a
+  # role. These four read actions are all `tofu plan`/`apply` needs to refresh
+  # the state of roles it does not manage. Do not add a write action here.
   statement {
     effect = "Allow"
     actions = [
       "iam:GetRole",
-      "iam:CreateRole",
-      "iam:DeleteRole",
-      "iam:TagRole",
-      "iam:AttachRolePolicy",
-      "iam:DetachRolePolicy",
-      "iam:PutRolePolicy",
-      "iam:DeleteRolePolicy",
       "iam:GetRolePolicy",
       "iam:ListRolePolicies",
       "iam:ListAttachedRolePolicies",
@@ -221,6 +225,13 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # iam:PassedToService: without that condition, passing a role to an
   # arbitrary AWS service is itself a path to broader access than the
   # attached policies alone would suggest.
+  #
+  # PassRole survives the "no IAM writes" rule because it is not a write.
+  # Passing a role whose contents ci_apply can neither create nor modify grants
+  # exactly the privileges bootstrap chose to put in that role -- the
+  # escalation only existed while ci_apply could author the role it passed.
+  # The later plan needs this to wire the runner, Step Functions and Batch
+  # Operations roles to their services.
   statement {
     effect    = "Allow"
     actions   = ["iam:PassRole"]
@@ -233,15 +244,25 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     }
   }
 
-  # The cloud-hub-backup-* resource scope above still matches both CI roles
-  # themselves, so without this Deny ci_apply could attach or put a policy on
-  # its own role (or ci_plan's) and gain arbitrary privileges within the same
-  # session. Both roles are created and managed only by this bootstrap
-  # module, applied by an administrator -- CI itself never needs to modify
-  # them. This closes that path while leaving ci_apply free to manage the
-  # project's other operational roles (the runner and cleanup roles a later
-  # task creates), since those aren't named cloud-hub-backup-ci-apply or
-  # cloud-hub-backup-ci-plan.
+  # DELIBERATELY REDUNDANT -- DO NOT DELETE AS DEAD WEIGHT.
+  #
+  # With every IAM mutation action removed from the Allow statements above,
+  # this Deny and the DenyAttachingPoliciesOutsideProject Deny below block
+  # actions that are no longer granted, so neither changes the effective
+  # permission set today. They are kept because an explicit Deny survives the
+  # thing that actually goes wrong: someone re-adding an Allow later. A future
+  # statement granting iam:PutRolePolicy on cloud-hub-backup-* would silently
+  # reopen the escalation path against the CI roles themselves; with this Deny
+  # present it does not, because an explicit Deny always beats an Allow.
+  # Removing these because "they match nothing" removes exactly the guard
+  # against the change that would make them matter.
+  #
+  # Original rationale: the cloud-hub-backup-* resource scope also matches
+  # both CI roles themselves, so an Allow on the IAM write actions would let
+  # ci_apply attach or put a policy on its own role (or ci_plan's) and gain
+  # arbitrary privileges within the same session. Both roles are created and
+  # managed only by this bootstrap module, applied by an administrator -- CI
+  # itself never needs to modify them.
   statement {
     sid    = "DenySelfModificationOfCIRoles"
     effect = "Deny"
@@ -260,21 +281,28 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     ]
   }
 
-  # DenySelfModificationOfCIRoles stops ci_apply from touching the two CI
-  # roles, but it can still manage *other* cloud-hub-backup-* roles (the
-  # runner and cleanup roles a later task creates) -- and nothing so far
-  # constrains which policy ARN may be attached to those. Without this,
-  # ci_apply could create e.g. cloud-hub-backup-shadow (matches the naming
-  # scope), attach AWS-managed AdministratorAccess to it, then iam:PassRole
-  # it to ec2/states/batchoperations.s3 once this project's next task grants
-  # ci_apply ec2:RunInstances / states:StartExecution / s3control:CreateJob --
-  # a privilege-escalation triad that is inert only until those actions
-  # exist. ArnNotLike makes this a Deny-based allowlist: the Deny fires
-  # (blocking the attach) whenever the policy ARN does NOT match this
-  # project's own customer-managed-policy naming convention, so every
+  # DELIBERATELY REDUNDANT -- DO NOT DELETE AS DEAD WEIGHT. Same reasoning as
+  # DenySelfModificationOfCIRoles above: iam:AttachRolePolicy is no longer
+  # allowed anywhere in this document, so this Deny matches nothing today. It
+  # is kept so that re-adding an Allow on iam:AttachRolePolicy cannot, on its
+  # own, restore the attach-AdministratorAccess route.
+  #
+  # Original rationale: with an Allow on iam:AttachRolePolicy over
+  # cloud-hub-backup-*, ci_apply could create e.g. cloud-hub-backup-shadow
+  # (matches the naming scope), attach AWS-managed AdministratorAccess to it,
+  # then iam:PassRole it to ec2/states/batchoperations.s3 once this project's
+  # next task grants ci_apply ec2:RunInstances / states:StartExecution /
+  # s3control:CreateJob. ArnNotLike makes this a Deny-based allowlist: the
+  # Deny fires (blocking the attach) whenever the policy ARN does NOT match
+  # this project's own customer-managed-policy naming convention, so every
   # AWS-managed policy -- AdministratorAccess included, since its ARN lives
   # under aws:policy/, not this account's policy/ path -- is blocked, while
   # this project's own policies remain attachable.
+  #
+  # Note what this Deny never covered, and why removing the Allows was the
+  # actual fix: iam:PutRolePolicy attaches an *inline* policy, which has no
+  # ARN, so no iam:PolicyARN condition can gate it. Narrowing could not reach
+  # that route; only withdrawing the write actions could.
   statement {
     sid       = "DenyAttachingPoliciesOutsideProject"
     effect    = "Deny"
@@ -313,3 +341,41 @@ resource "aws_iam_role_policy" "ci_apply_permissions" {
   role   = aws_iam_role.ci_apply.id
   policy = data.aws_iam_policy_document.ci_apply_permissions.json
 }
+
+# ============================================================================
+# TODO (next plan): the operational roles belong HERE, in bootstrap.
+# ============================================================================
+#
+# ci_apply no longer holds iam:CreateRole, iam:PutRolePolicy,
+# iam:AttachRolePolicy or any other IAM write action (see the IAM read-only
+# statement above for why). That means CI *cannot* create these roles, so
+# declaring them in a per-environment module under modules/ or envs/ would
+# fail at apply time with an AccessDenied on iam:CreateRole. They must be
+# declared in this file and applied by an administrator running bootstrap
+# directly, the same way the two CI roles are.
+#
+# The four roles the archive design needs, with the names ci_apply's
+# iam:PassRole condition and the cloud-hub-backup-* resource scope already
+# anticipate:
+#
+#   1. cloud-hub-backup-runner            -- EC2 instance role for the
+#                                            copy/verify runner
+#                                            (iam:PassedToService ec2.amazonaws.com)
+#   2. cloud-hub-backup-cleanup           -- tears down runner resources and
+#                                            expired multipart uploads after a
+#                                            run
+#   3. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
+#                                            (iam:PassedToService
+#                                            batchoperations.s3.amazonaws.com)
+#   4. cloud-hub-backup-step-functions    -- Step Functions state machine
+#                                            execution role
+#                                            (iam:PassedToService states.amazonaws.com)
+#
+# Their permission sets are deliberately NOT guessed at here: they follow from
+# the copy/verify design that the next plan specifies, and inventing them now
+# would bake in speculation that later has to be unpicked. When they are
+# added, ci_apply will also need the matching invoke actions
+# (ec2:RunInstances, states:StartExecution, s3control:CreateJob) -- those are
+# safe to grant precisely because the roles being passed are authored here and
+# CI cannot rewrite them.
+# ============================================================================
