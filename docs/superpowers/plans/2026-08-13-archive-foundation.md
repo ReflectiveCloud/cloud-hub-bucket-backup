@@ -478,6 +478,35 @@ run "trust_policies_are_exact_match_and_wildcard_free" {
     ][0] == "sts.amazonaws.com"
     error_message = "trust policy must pin the sts.amazonaws.com audience"
   }
+
+  # The plan role's trust policy is exposed to every fork's pull requests, so
+  # it needs the same three guards as the apply role, not just the exact-
+  # subject check above. Without these, a regression that dropped the plan
+  # role's audience pin or introduced a wildcard/StringLike would pass
+  # silently.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:aud"]
+    ][0] == "sts.amazonaws.com"
+    error_message = "plan trust policy must pin the sts.amazonaws.com audience"
+  }
+
+  assert {
+    condition = !can(regex("\\*", [
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+    ][0]))
+    error_message = "plan role subject must contain no wildcard"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.ci_plan_assume.json).Statement :
+      !can(s.Condition.StringLike)
+    ])
+    error_message = "plan trust policy must use StringEquals, never StringLike"
+  }
 }
 
 run "plan_role_is_read_only" {
@@ -486,6 +515,319 @@ run "plan_role_is_read_only" {
   assert {
     condition     = aws_iam_role_policy_attachment.ci_plan_readonly.policy_arn == "arn:aws:iam::aws:policy/ReadOnlyAccess"
     error_message = "the PR plan role must be read-only"
+  }
+}
+
+run "ci_role_policies_have_no_privilege_escalation_paths" {
+  command = plan
+
+  # Every module with an S3 backend needs `tofu plan` to read its own state
+  # object from reflective-opentofu-state, and an explicit Deny always wins
+  # over the AWS-managed ReadOnlyAccess Allow that supplies it. Selecting the
+  # statement by its unique Sid, then indexing [0], means a dropped
+  # NotResource -- or the whole statement being dropped -- errors here
+  # (index out of range) instead of the assertion passing vacuously.
+  # try() around the Sid lookup is only there because most statements in
+  # these documents have no sid at all (raw s.Sid errors on those, since the
+  # decoded object simply lacks the key) -- it does not soften the check
+  # itself. The [0] index below still errors, unmasked, if no statement in
+  # the document has this exact Sid.
+  #
+  # The expected value is scoped to this project's own key prefix, not the
+  # whole bucket: reflective-opentofu-state is shared across projects, and a
+  # bucket-wide carve-out would let a pull-request build on this public repo
+  # read every other project's tfstate.
+  assert {
+    condition = contains(
+      flatten([[
+        for s in jsondecode(data.aws_iam_policy_document.ci_plan_deny_dataplane.json).Statement :
+        s.NotResource if try(s.Sid, "") == "DenyObjectDataPlaneExceptState"
+      ][0]]),
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*"
+    )
+    error_message = "the object-read deny must carve out only this project's prefix of the state bucket via NotResource"
+  }
+
+  # ci_apply's cloud-hub-backup-* IAM resource scope also matches its own
+  # role name (and ci_plan's), so without an explicit self-modification Deny
+  # it could attach or put a policy on either CI role and escalate to
+  # arbitrary privileges within the same session. Same Sid-and-index
+  # technique as above: a dropped statement errors rather than passing.
+  assert {
+    condition = alltrue([
+      for role_arn in [
+        "arn:aws:iam::123456789012:role/cloud-hub-backup-ci-apply",
+        "arn:aws:iam::123456789012:role/cloud-hub-backup-ci-plan",
+      ] :
+      contains([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.Resource if try(s.Sid, "") == "DenySelfModificationOfCIRoles"
+      ][0], role_arn)
+    ])
+    error_message = "ci_apply must be denied from modifying either CI role's trust or permissions"
+  }
+
+  # Full-set comparison, not a subset check: asserting only PutRolePolicy and
+  # AttachRolePolicy would let a regression silently drop
+  # UpdateAssumeRolePolicy -- the most dangerous of the seven, since rewriting
+  # a role's own trust policy lets it be assumed by anyone. toset() makes the
+  # comparison order-independent; any action added or removed fails this.
+  assert {
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenySelfModificationOfCIRoles"
+      ][0]) == toset([
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:DeleteRole",
+      "iam:CreateRole",
+    ])
+    error_message = "the CI-role self-modification deny must cover exactly these seven actions, no more, no fewer"
+  }
+
+  # ci_apply can still manage the project's *other* cloud-hub-backup-* roles
+  # (the runner and cleanup roles a later task creates), and nothing before
+  # this statement constrained which policy ARN may be attached to those --
+  # AdministratorAccess included. Once a later task grants ci_apply
+  # ec2:RunInstances / states:StartExecution / s3control:CreateJob, the triad
+  # of create-role + attach-any-policy + iam:PassRole becomes a live
+  # escalation path, not just a theoretical one. This asserts the ArnNotLike
+  # allowlist condition is present and pinned to this project's own
+  # customer-managed-policy naming convention.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.ArnNotLike["iam:PolicyARN"] if try(s.Sid, "") == "DenyAttachingPoliciesOutsideProject"
+    ][0] == "arn:aws:iam::123456789012:policy/cloud-hub-backup-*"
+    error_message = "attaching a policy to a cloud-hub-backup-* role must be denied unless the policy ARN matches this project's own naming convention"
+  }
+
+  # --- bootstrap owns all IAM: ci_apply must hold no IAM write action -------
+  #
+  # The two Deny statements asserted above were each written to neutralise one
+  # escalation route while ci_apply still held IAM write actions. Narrowing
+  # could never finish the job: a Deny keyed on iam:PolicyARN cannot gate
+  # iam:PutRolePolicy, because an inline policy has no ARN. The mechanism, not
+  # the symptom, is that CI could author a role's permissions at all.
+  #
+  # These three assertions enumerate every action of every Allow statement in
+  # the decoded document, so they fail on ANY re-introduced write action --
+  # including one nobody thought to name here -- rather than on a single
+  # hardcoded string.
+
+  # The load-bearing one: the set of iam:-prefixed actions granted across all
+  # Allow statements must be EXACTLY these five. Equality, not a subset check,
+  # so it fails both ways -- a re-added iam:CreateRole fails it, and so does an
+  # extraction that silently matched nothing (an empty set is not equal to the
+  # five), which is what keeps the enumeration below from being vacuous.
+  assert {
+    condition = toset([
+      for a in flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([s.Action]) if s.Effect == "Allow"
+      ]) : a if startswith(a, "iam:")
+      ]) == toset([
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:PassRole",
+    ])
+    error_message = "ci_apply may Allow only the four read-only IAM actions plus the conditioned iam:PassRole -- bootstrap owns all IAM, CI never mints or mutates a role"
+  }
+
+  # The same rule stated as a denylist of the seven write actions that were
+  # removed, so a regression names the offending action in the diff rather
+  # than only reporting a set mismatch.
+  assert {
+    condition = length(setintersection(
+      toset(flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([s.Action]) if s.Effect == "Allow"
+      ])),
+      toset([
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:TagRole",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+      ])
+    )) == 0
+    error_message = "no Allow statement in ci_apply may grant an IAM role-mutation action; the operational roles belong in bootstrap/main.tf, not in a CI-applied module"
+  }
+
+  # A bare "*" action would grant every IAM write without the string "iam:"
+  # appearing anywhere, slipping past both assertions above.
+  assert {
+    condition = !contains(
+      flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([s.Action]) if s.Effect == "Allow"
+      ]),
+      "*"
+    )
+    error_message = "no Allow statement in ci_apply may grant the bare wildcard action"
+  }
+}
+
+run "ci_apply_is_bounded_to_this_project" {
+  command = plan
+
+  # The IAM escalation path is closed by ci_apply holding no IAM write action.
+  # These assertions cover the other direction: what ci_apply can reach with
+  # the wildcard service Allows it does hold. s3:* on "*" let it read and
+  # write every other project's tfstate in the shared state bucket, rewrite
+  # any bucket's policy, and switch off the account's public access block --
+  # a more direct compromise route than the IAM one, since poisoning another
+  # project's state makes that project's next apply build attacker-chosen
+  # resources under its own credentials.
+  #
+  # Same Sid-and-[0] technique as the block above: a dropped statement raises
+  # an index error rather than passing vacuously. flatten() normalises the
+  # provider's habit of collapsing a single-element list to a bare string.
+
+  # Set equality, not containment: an entry ADDED to the allowlist is exactly
+  # the regression this must catch, and a subset check would wave it through.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotResource if try(s.Sid, "") == "DenyS3OutsideProjectScope"
+      ][0]])) == toset([
+      "arn:aws:s3:::reflective-cloud-hub-archive",
+      "arn:aws:s3:::reflective-cloud-hub-archive/*",
+      "arn:aws:s3:::reflective-cloud-hub-archive-logs",
+      "arn:aws:s3:::reflective-cloud-hub-archive-logs/*",
+      "arn:aws:s3:::reflective-opentofu-state",
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*",
+    ])
+    error_message = "the S3 scope deny must allowlist exactly the archive bucket, its log bucket, and this project's own prefix of the shared state bucket -- no more"
+  }
+
+  # The deny is worthless if its action set stops covering everything the
+  # Allow grants. s3:* on both sides is what makes the NotResource list the
+  # single boundary.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyS3OutsideProjectScope"
+    ][0] == "s3:*"
+    error_message = "the S3 scope deny must cover s3:*, matching the breadth of the Allow it bounds"
+  }
+
+  # A wildcard in the BUCKET-NAME position of any allowlist entry silently
+  # reopens the whole thing: "arn:aws:s3:::*" or even
+  # "arn:aws:s3:::reflective-*" would let the deny fall through for buckets
+  # this project does not own. Wildcards after the first "/" are fine and
+  # expected -- those are object keys within an already-named bucket. A bare
+  # "*" entry is caught by the same check, since it has no "/" to split on.
+  assert {
+    condition = alltrue([
+      for r in flatten([[
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.NotResource if try(s.Sid, "") == "DenyS3OutsideProjectScope"
+      ][0]]) :
+      !can(regex("\\*", split("/", replace(r, "arn:aws:s3:::", ""))[0]))
+    ])
+    error_message = "no S3 allowlist entry may carry a wildcard in the bucket-name position; only object-key wildcards after the first slash are permitted"
+  }
+
+  # The bare state-bucket ARN must stay in the allowlist above (the S3 backend
+  # needs s3:ListBucket on the bucket), but bucket-level access is far more
+  # than listing -- s3:PutBucketPolicy there would grant any principal access
+  # to every project's state and defeat the object-prefix scoping entirely.
+  # Deny + NotAction pins bucket-level reach to three reads.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotAction if try(s.Sid, "") == "DenyStateBucketAdministration"
+      ][0]])) == toset([
+      "s3:ListBucket",
+      "s3:GetBucketLocation",
+      "s3:GetBucketVersioning",
+    ])
+    error_message = "on the shared state bucket ci_apply may perform exactly these three read actions; anything else -- PutBucketPolicy above all -- must stay denied"
+  }
+
+  # Bare bucket ARN, no trailing wildcard: this deny must not reach the state
+  # OBJECTS under cloud-hub-bucket-backup/, which the backend must read and
+  # write.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "DenyStateBucketAdministration"
+    ][0] == "arn:aws:s3:::reflective-opentofu-state"
+    error_message = "the state-bucket administration deny must name the bucket ARN alone, so it never matches the state objects the backend reads and writes"
+  }
+
+  # The trailing wildcard is the six-character suffix AWS assigns at creation,
+  # not laxity -- the full name path is still pinned.
+  assert {
+    condition = flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotResource if try(s.Sid, "") == "DenySecretsManagerOutsideProjectSecret"
+      ][0]]) == [
+      "arn:aws:secretsmanager:us-west-2:123456789012:secret:cloud-hub-backup/source-credentials-*",
+    ]
+    error_message = "Secrets Manager access must be bounded to this project's single source-credentials secret"
+  }
+
+  # Both entries required: SNS authorises subscription operations against the
+  # subscription ARN, not the topic ARN, so dropping the second breaks the
+  # provider's read of aws_sns_topic_subscription.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotResource if try(s.Sid, "") == "DenySNSOutsideProjectTopic"
+      ][0]])) == toset([
+      "arn:aws:sns:us-west-2:123456789012:cloud-hub-backup-alerts",
+      "arn:aws:sns:us-west-2:123456789012:cloud-hub-backup-alerts:*",
+    ])
+    error_message = "SNS access must be bounded to this project's alert topic and its subscriptions"
+  }
+}
+
+run "archive_immutability_deny_does_not_block_bucket_creation" {
+  command = plan
+
+  # This Deny protects the archive's immutability, but it sits directly on the
+  # path that CREATES the archive. A later task declares
+  # aws_s3_bucket_versioning.archive, and object_lock_enabled = true at
+  # CreateBucket requires a versioned bucket, so denying
+  # s3:PutBucketVersioning here stops ci_apply from building the archive
+  # bucket at all -- a mid-apply AccessDenied on a module whose own tests
+  # pass, which is a miserable thing to diagnose. S3 already refuses to
+  # suspend versioning on an Object Lock bucket, so the Deny bought nothing
+  # for that cost.
+  #
+  # Set equality rather than a subset check, so this fails in both
+  # directions: re-adding s3:PutBucketVersioning breaks the build and fails
+  # here, and dropping one of the three real protections also fails here.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
+      ][0]])) == toset([
+      "s3:BypassGovernanceRetention",
+      "s3:PutBucketObjectLockConfiguration",
+      "s3:PutLifecycleConfiguration",
+    ])
+    error_message = "the archive immutability deny must cover exactly BypassGovernanceRetention, PutBucketObjectLockConfiguration and PutLifecycleConfiguration"
+  }
+
+  # Subsumed by the set equality above, kept for the diagnostic: this names
+  # the one action and the reason, so whoever re-adds it reads why rather than
+  # just seeing a set mismatch.
+  assert {
+    condition = !contains(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
+    ][0]]), "s3:PutBucketVersioning")
+    error_message = "s3:PutBucketVersioning must stay out of this deny: Object Lock requires versioning, so denying it makes the archive bucket uncreatable, and S3 already refuses to suspend versioning on an Object Lock bucket"
   }
 }
 ```
@@ -532,6 +874,16 @@ variable "aws_region" {
   type        = string
   description = "Region for the provider. All resources here are global IAM, but the provider requires it."
   default     = "us-west-2"
+}
+
+variable "archive_bucket_name" {
+  type        = string
+  description = <<-EOT
+    Name of the immutable archive bucket. The apply role's Deny on
+    retention-weakening actions is scoped to exactly this bucket ARN, so a
+    later task's separate log bucket keeps its own lifecycle rule.
+  EOT
+  default     = "reflective-cloud-hub-archive"
 }
 ```
 
@@ -630,6 +982,53 @@ resource "aws_iam_role_policy" "ci_plan_state" {
   policy = data.aws_iam_policy_document.ci_plan_state.json
 }
 
+# AWS-managed ReadOnlyAccess (attached above) includes account-wide
+# s3:GetObject, secretsmanager:GetSecretValue and kms:Decrypt -- object-level
+# data reads, not just metadata. ViewOnlyAccess would drop those but also
+# drops s3:GetBucketPolicy / s3:GetBucketVersioning that `tofu plan`'s refresh
+# needs, so it is not a substitute. This inline Deny wins over the managed
+# Allow instead: pull-request builds on a public repo can plan against this
+# infrastructure without being able to exfiltrate any object, secret, or
+# KMS-encrypted payload.
+#
+# The object-read deny is split from the secret/key deny and carries a
+# not_resources carve-out for the state bucket: `tofu plan` itself reads the
+# state object from reflective-opentofu-state via the S3 backend, and an
+# explicit Deny overrides every Allow, so a blanket resources = ["*"] here
+# would break `plan` for every module with an S3 backend. Secrets Manager and
+# KMS have no equivalent legitimate-read requirement for a plan role, so that
+# statement keeps its unqualified resources = ["*"].
+#
+# The carve-out is scoped to this project's own key prefix, not the whole
+# bucket: reflective-opentofu-state is shared across projects, each under its
+# own prefix, and a bucket-wide carve-out would let a pull-request build on
+# this public repo read every other project's tfstate too -- state files
+# routinely contain resource attributes that were never meant to be public.
+# Matches the prefix ci_plan_state's lockfile Allow already uses below.
+data "aws_iam_policy_document" "ci_plan_deny_dataplane" {
+  statement {
+    sid     = "DenyObjectDataPlaneExceptState"
+    effect  = "Deny"
+    actions = ["s3:GetObject", "s3:GetObjectVersion"]
+    not_resources = [
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*",
+    ]
+  }
+
+  statement {
+    sid       = "DenySecretAndKeyMaterial"
+    effect    = "Deny"
+    actions   = ["secretsmanager:GetSecretValue", "kms:Decrypt"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ci_plan_deny_dataplane" {
+  name   = "deny-dataplane-reads"
+  role   = aws_iam_role.ci_plan.id
+  policy = data.aws_iam_policy_document.ci_plan_deny_dataplane.json
+}
+
 # --- apply role: assumed only from the protected `prod` environment ---------
 
 data "aws_iam_policy_document" "ci_apply_assume" {
@@ -665,8 +1064,9 @@ resource "aws_iam_role" "ci_apply" {
   depends_on = [aws_iam_openid_connect_provider.github]
 }
 
-# Scoped rather than AdministratorAccess: this role manages S3, IAM for the
-# runner, Secrets Manager containers, SNS, CloudWatch and Chatbot only.
+# Non-IAM infrastructure actions: S3, Secrets Manager containers, SNS,
+# CloudWatch and Chatbot. None of these can grant broader account access than
+# they name, so a wildcard resource carries no escalation risk.
 data "aws_iam_policy_document" "ci_apply_permissions" {
   statement {
     effect = "Allow"
@@ -681,30 +1081,268 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "sns:*",
       "cloudwatch:*",
       "chatbot:*",
-      "iam:GetRole",
-      "iam:CreateRole",
-      "iam:DeleteRole",
-      "iam:PassRole",
-      "iam:TagRole",
-      "iam:AttachRolePolicy",
-      "iam:DetachRolePolicy",
-      "iam:PutRolePolicy",
-      "iam:DeleteRolePolicy",
-      "iam:GetRolePolicy",
-      "iam:ListRolePolicies",
-      "iam:ListAttachedRolePolicies",
     ]
     resources = ["*"]
   }
 
-  # Never allow CI to weaken the archive's immutability.
+  # IAM: read-only, and nothing else.
+  #
+  # Three earlier rounds tried to make CI's IAM *write* access safe by
+  # narrowing it -- scoping the resource to cloud-hub-backup-*, denying
+  # self-modification of the two CI roles, then denying attachment of policies
+  # outside this project's naming convention. Each closed a symptom and left
+  # the mechanism intact. The last route open was inline policies: a Deny that
+  # gates iam:AttachRolePolicy on iam:PolicyARN cannot gate iam:PutRolePolicy,
+  # because an inline policy has no ARN to match. ci_apply could therefore
+  # create cloud-hub-backup-shadow, PutRolePolicy an inline
+  # {"Action":"*","Resource":"*"} onto it, and iam:PassRole it to
+  # ec2/states/batchoperations.s3 -- services the next plan grants ci_apply the
+  # ability to invoke.
+  #
+  # The decision instead: bootstrap owns all IAM; CI never mints or mutates a
+  # role. These four read actions are all `tofu plan`/`apply` needs to refresh
+  # the state of roles it does not manage. Do not add a write action here.
   statement {
+    effect = "Allow"
+    actions = [
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+    ]
+    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
+  }
+
+  # iam:PassRole is kept separate from the statement above and gated by
+  # iam:PassedToService: without that condition, passing a role to an
+  # arbitrary AWS service is itself a path to broader access than the
+  # attached policies alone would suggest.
+  #
+  # PassRole survives the "no IAM writes" rule because it is not a write.
+  # Passing a role whose contents ci_apply can neither create nor modify grants
+  # exactly the privileges bootstrap chose to put in that role -- the
+  # escalation only existed while ci_apply could author the role it passed.
+  # The later plan needs this to wire the runner, Step Functions and Batch
+  # Operations roles to their services.
+  statement {
+    effect    = "Allow"
+    actions   = ["iam:PassRole"]
+    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ec2.amazonaws.com", "states.amazonaws.com", "batchoperations.s3.amazonaws.com"]
+    }
+  }
+
+  # DELIBERATELY REDUNDANT -- DO NOT DELETE AS DEAD WEIGHT.
+  #
+  # With every IAM mutation action removed from the Allow statements above,
+  # this Deny and the DenyAttachingPoliciesOutsideProject Deny below block
+  # actions that are no longer granted, so neither changes the effective
+  # permission set today. They are kept because an explicit Deny survives the
+  # thing that actually goes wrong: someone re-adding an Allow later. A future
+  # statement granting iam:PutRolePolicy on cloud-hub-backup-* would silently
+  # reopen the escalation path against the CI roles themselves; with this Deny
+  # present it does not, because an explicit Deny always beats an Allow.
+  # Removing these because "they match nothing" removes exactly the guard
+  # against the change that would make them matter.
+  #
+  # Original rationale: the cloud-hub-backup-* resource scope also matches
+  # both CI roles themselves, so an Allow on the IAM write actions would let
+  # ci_apply attach or put a policy on its own role (or ci_plan's) and gain
+  # arbitrary privileges within the same session. Both roles are created and
+  # managed only by this bootstrap module, applied by an administrator -- CI
+  # itself never needs to modify them.
+  statement {
+    sid    = "DenySelfModificationOfCIRoles"
+    effect = "Deny"
+    actions = [
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:DeleteRole",
+      "iam:CreateRole",
+    ]
+    resources = [
+      "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-ci-apply",
+      "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-ci-plan",
+    ]
+  }
+
+  # DELIBERATELY REDUNDANT -- DO NOT DELETE AS DEAD WEIGHT. Same reasoning as
+  # DenySelfModificationOfCIRoles above: iam:AttachRolePolicy is no longer
+  # allowed anywhere in this document, so this Deny matches nothing today. It
+  # is kept so that re-adding an Allow on iam:AttachRolePolicy cannot, on its
+  # own, restore the attach-AdministratorAccess route.
+  #
+  # Original rationale: with an Allow on iam:AttachRolePolicy over
+  # cloud-hub-backup-*, ci_apply could create e.g. cloud-hub-backup-shadow
+  # (matches the naming scope), attach AWS-managed AdministratorAccess to it,
+  # then iam:PassRole it to ec2/states/batchoperations.s3 once this project's
+  # next task grants ci_apply ec2:RunInstances / states:StartExecution /
+  # s3control:CreateJob. ArnNotLike makes this a Deny-based allowlist: the
+  # Deny fires (blocking the attach) whenever the policy ARN does NOT match
+  # this project's own customer-managed-policy naming convention, so every
+  # AWS-managed policy -- AdministratorAccess included, since its ARN lives
+  # under aws:policy/, not this account's policy/ path -- is blocked, while
+  # this project's own policies remain attachable.
+  #
+  # Note what this Deny never covered, and why removing the Allows was the
+  # actual fix: iam:PutRolePolicy attaches an *inline* policy, which has no
+  # ARN, so no iam:PolicyARN condition can gate it. Narrowing could not reach
+  # that route; only withdrawing the write actions could.
+  statement {
+    sid       = "DenyAttachingPoliciesOutsideProject"
+    effect    = "Deny"
+    actions   = ["iam:AttachRolePolicy"]
+    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
+
+    condition {
+      test     = "ArnNotLike"
+      variable = "iam:PolicyARN"
+      values   = ["arn:aws:iam::${var.account_id}:policy/cloud-hub-backup-*"]
+    }
+  }
+
+  # Never allow CI to weaken the archive's immutability. Scoped to the
+  # archive bucket alone (no wildcard on the name): a later task's separate
+  # log bucket legitimately needs s3:PutLifecycleConfiguration, and tofu
+  # needs s3:PutBucketPolicy account-wide to manage the archive's policy at
+  # all, so neither of those can be denied globally.
+  #
+  # s3:PutBucketVersioning IS DELIBERATELY ABSENT -- DO NOT "TIGHTEN" IT BACK IN.
+  #
+  # It looks like it belongs here and it does not. Two reasons, and the first
+  # one is a build break, not a preference:
+  #
+  #   1. It makes the archive module unappliable. A later task in this plan
+  #      declares aws_s3_bucket_versioning.archive, and Object Lock requires
+  #      versioning -- aws_s3_bucket.archive sets object_lock_enabled = true at
+  #      CreateBucket, which S3 only accepts on a versioned bucket. Denying the
+  #      action means ci_apply cannot create the archive bucket at all. The
+  #      failure is a mid-apply AccessDenied on a module that passes its own
+  #      tests, so it will not be obvious where it came from.
+  #   2. It protected nothing. S3 itself refuses to suspend versioning on a
+  #      bucket with Object Lock enabled. The guarantee this Deny appeared to
+  #      add was already enforced one layer down, by the service.
+  #
+  # So it cost the build and bought nothing. The other three stay: the plan
+  # deliberately creates neither an object-lock configuration nor a lifecycle
+  # rule on the archive bucket (both are declared with count = 0 precisely so
+  # their absence is testable), and BypassGovernanceRetention is never
+  # legitimate from CI.
+  statement {
+    sid    = "DenyArchiveImmutabilityWeakening"
     effect = "Deny"
     actions = [
       "s3:BypassGovernanceRetention",
-      "s3:PutBucketVersioning",
+      "s3:PutBucketObjectLockConfiguration",
+      "s3:PutLifecycleConfiguration",
     ]
-    resources = ["*"]
+    resources = [
+      "arn:aws:s3:::${var.archive_bucket_name}",
+      "arn:aws:s3:::${var.archive_bucket_name}/*",
+    ]
+  }
+
+  # Bound the s3:* Allow above to the buckets this project owns.
+  #
+  # The Allow stays a wildcard on purpose: enumerating every S3 action the AWS
+  # provider issues across bucket creation, policy, versioning, Object Lock,
+  # lifecycle, logging, encryption and public-access-block is brittle, and a
+  # missing action surfaces as a mid-apply failure. Bounding the *resource*
+  # instead achieves least privilege without that fragility.
+  #
+  # Deny + NotResource reads as: deny s3:* on everything EXCEPT these ARNs. The
+  # resource element of a Deny matches when the request's resource is NOT in
+  # the listed set, and a Deny fires when action and resource both match, so a
+  # request against an unlisted bucket is denied and a request against a listed
+  # one falls through to the Allow. This is the safe polarity of the idiom --
+  # NotResource is dangerous with Allow, not with Deny.
+  #
+  # Account-level S3 actions are caught by the same mechanism, which is part of
+  # the point: s3:PutAccountPublicAccessBlock, s3:ListAllMyBuckets and
+  # s3:CreateJob take no resource ARN, so IAM evaluates their request resource
+  # as "*", which matches none of the specific ARNs below, so NotResource is
+  # satisfied and the Deny fires. Turning off the account's public access block
+  # was reachable through the old s3:* on "*"; it is not now.
+  #
+  # s3:ListAllMyBuckets is deliberately not excepted. The provider reads the
+  # buckets this project manages with HeadBucket/GetBucket* against a known
+  # name, not by enumerating the account. If a later task adds the plural
+  # aws_s3_buckets data source, add a narrow exception for that one action --
+  # do not widen this list.
+  statement {
+    sid     = "DenyS3OutsideProjectScope"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    not_resources = [
+      "arn:aws:s3:::${var.archive_bucket_name}",
+      "arn:aws:s3:::${var.archive_bucket_name}/*",
+      "arn:aws:s3:::${var.archive_bucket_name}-logs",
+      "arn:aws:s3:::${var.archive_bucket_name}-logs/*",
+      "arn:aws:s3:::reflective-opentofu-state",
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*",
+    ]
+  }
+
+  # The bare state-bucket ARN has to appear in the allowlist above, because the
+  # S3 backend's documented IAM requirements include s3:ListBucket on the
+  # bucket itself (HeadObject/ListObjectsV2 during init and state refresh).
+  # That single entry is bucket-LEVEL, though, and bucket-level actions are far
+  # more than listing: s3:PutBucketPolicy on the shared state bucket would let
+  # ci_apply grant any principal full access to every project's state, which
+  # would defeat the object-prefix scoping above entirely, and
+  # s3:PutBucketVersioning would destroy the state-recovery mechanism the
+  # runbook depends on.
+  #
+  # Deny + NotAction inverts the allowlist onto actions: on this one bucket
+  # ARN, everything except these three reads is denied. Object-level requests
+  # are unaffected -- arn:aws:s3:::reflective-opentofu-state has no trailing
+  # wildcard, so it does not match .../cloud-hub-bucket-backup/prod.tfstate.
+  statement {
+    sid    = "DenyStateBucketAdministration"
+    effect = "Deny"
+    not_actions = [
+      "s3:ListBucket",
+      "s3:GetBucketLocation",
+      "s3:GetBucketVersioning",
+    ]
+    resources = ["arn:aws:s3:::reflective-opentofu-state"]
+  }
+
+  # Same resource-bounding treatment for the two lesser wildcards. The secret
+  # ARN carries a six-character random suffix AWS assigns at creation, so the
+  # trailing wildcard is required rather than lax -- it is the documented way
+  # to name a secret whose ARN is not yet known, and it still pins the full
+  # name path cloud-hub-backup/source-credentials.
+  statement {
+    sid     = "DenySecretsManagerOutsideProjectSecret"
+    effect  = "Deny"
+    actions = ["secretsmanager:*"]
+    not_resources = [
+      "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:cloud-hub-backup/source-credentials-*",
+    ]
+  }
+
+  # Both the topic ARN and its subscription children are listed: SNS
+  # authorises GetSubscriptionAttributes / SetSubscriptionAttributes /
+  # Unsubscribe against the SUBSCRIPTION ARN
+  # (arn:aws:sns:...:cloud-hub-backup-alerts:<uuid>), not the topic ARN, so
+  # omitting the second entry would deny the provider's read of
+  # aws_sns_topic_subscription and break every plan after the first apply.
+  statement {
+    sid     = "DenySNSOutsideProjectTopic"
+    effect  = "Deny"
+    actions = ["sns:*"]
+    not_resources = [
+      "arn:aws:sns:${var.aws_region}:${var.account_id}:cloud-hub-backup-alerts",
+      "arn:aws:sns:${var.aws_region}:${var.account_id}:cloud-hub-backup-alerts:*",
+    ]
   }
 }
 
@@ -713,6 +1351,44 @@ resource "aws_iam_role_policy" "ci_apply_permissions" {
   role   = aws_iam_role.ci_apply.id
   policy = data.aws_iam_policy_document.ci_apply_permissions.json
 }
+
+# ============================================================================
+# TODO (next plan): the operational roles belong HERE, in bootstrap.
+# ============================================================================
+#
+# ci_apply no longer holds iam:CreateRole, iam:PutRolePolicy,
+# iam:AttachRolePolicy or any other IAM write action (see the IAM read-only
+# statement above for why). That means CI *cannot* create these roles, so
+# declaring them in a per-environment module under modules/ or envs/ would
+# fail at apply time with an AccessDenied on iam:CreateRole. They must be
+# declared in this file and applied by an administrator running bootstrap
+# directly, the same way the two CI roles are.
+#
+# The four roles the archive design needs, with the names ci_apply's
+# iam:PassRole condition and the cloud-hub-backup-* resource scope already
+# anticipate:
+#
+#   1. cloud-hub-backup-runner            -- EC2 instance role for the
+#                                            copy/verify runner
+#                                            (iam:PassedToService ec2.amazonaws.com)
+#   2. cloud-hub-backup-cleanup           -- tears down runner resources and
+#                                            expired multipart uploads after a
+#                                            run
+#   3. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
+#                                            (iam:PassedToService
+#                                            batchoperations.s3.amazonaws.com)
+#   4. cloud-hub-backup-step-functions    -- Step Functions state machine
+#                                            execution role
+#                                            (iam:PassedToService states.amazonaws.com)
+#
+# Their permission sets are deliberately NOT guessed at here: they follow from
+# the copy/verify design that the next plan specifies, and inventing them now
+# would bake in speculation that later has to be unpicked. When they are
+# added, ci_apply will also need the matching invoke actions
+# (ec2:RunInstances, states:StartExecution, s3control:CreateJob) -- those are
+# safe to grant precisely because the roles being passed are authored here and
+# CI cannot rewrite them.
+# ============================================================================
 ```
 
 Create `bootstrap/outputs.tf`:
@@ -740,7 +1416,7 @@ output "github_oidc_provider_arn" {
 cd bootstrap && tofu init && tofu test
 ```
 
-Expected: `Success! 2 passed, 0 failed.`
+Expected: `Success! 5 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the wildcard guard actually fires**
 
@@ -756,7 +1432,7 @@ Expected: FAIL on **two** assertions — `apply role subject must be exactly the
 cd bootstrap && tofu test
 ```
 
-Expected: back to `Success! 2 passed`.
+Expected: back to `Success! 5 passed`.
 
 - [ ] **Step 6: Commit**
 
@@ -1901,7 +2577,7 @@ An empty archive is the failure that matters most, and S3's daily storage metric
 **Interfaces:**
 - Consumes: `bucket_id` from `modules/archive-bucket` (Task 4).
 - Produces: output `alert_topic_arn` (`string`), consumed by Plan 2's Step Functions failure paths.
-- Input variables: `archive_bucket_id` (`string`), `alert_email` (`string`), `slack_workspace_id` (`string`, default `""`), `slack_channel_id` (`string`, default `""`).
+- Input variables: `archive_bucket_id` (`string`), `alert_email` (`string`, default `""`), `slack_workspace_id` (`string`, default `""`), `slack_channel_id` (`string`, default `""`). At least one channel must be configured; a `precondition` enforces it.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1972,7 +2648,7 @@ run "alarm_notifies_the_topic" {
   }
 
   assert {
-    condition     = aws_sns_topic_subscription.email.protocol == "email"
+    condition     = aws_sns_topic_subscription.email[0].protocol == "email"
     error_message = "an email subscription is the credential-free notification path"
   }
 }
@@ -2008,7 +2684,13 @@ variable "archive_bucket_id" {
 
 variable "alert_email" {
   type        = string
-  description = "Address subscribed to the alert topic. Requires one-time confirmation by clicking the link AWS emails."
+  description = <<-EOT
+    Address subscribed to the alert topic. Optional: leave empty to use Slack
+    alone. When set, AWS emails a confirmation link that someone must click —
+    until then the subscription sits in PendingConfirmation and every alarm
+    goes nowhere, silently.
+  EOT
+  default     = ""
 }
 
 variable "slack_workspace_id" {
@@ -2053,9 +2735,20 @@ resource "aws_sns_topic" "alerts" {
 }
 
 resource "aws_sns_topic_subscription" "email" {
+  count = var.alert_email != "" ? 1 : 0
+
   topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = var.alert_email
+
+  # An alert topic nobody is subscribed to is worse than no topic, because it
+  # looks configured. Fail the plan rather than ship a silent alarm path.
+  lifecycle {
+    precondition {
+      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
+      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
+    }
+  }
 }
 
 # An empty archive is the highest-severity failure. S3 daily storage metrics
@@ -2231,7 +2924,8 @@ variable "archive_bucket_name" {
 
 variable "alert_email" {
   type        = string
-  description = "Address subscribed to the alert topic."
+  description = "Address subscribed to the alert topic. Optional when Slack is configured."
+  default     = ""
 }
 
 variable "slack_workspace_id" {
@@ -2338,13 +3032,17 @@ Create `envs/prod/terraform.tfvars.example`:
 # Copy to terraform.tfvars, which is gitignored, and fill in real values.
 # Never commit terraform.tfvars.
 
-account_id  = "123456789012"
-alert_email = "you@example.org"
+account_id = "123456789012"
 
-# Optional. Both are identifiers, not credentials. Leave empty to skip
-# Chatbot and rely on the email subscription alone.
-slack_workspace_id = ""
-slack_channel_id   = ""
+# Slack is the primary alert channel for this project. Both IDs are
+# identifiers, not credentials, so they are safe here — but the workspace must
+# be authorized once in the AWS console first (see docs/bootstrap.md step 4).
+slack_workspace_id = "T00000000"
+slack_channel_id   = "C00000000"
+
+# Optional fallback. Leave empty for Slack only. If set, someone must click
+# the confirmation link AWS emails, or the subscription never activates.
+alert_email = ""
 ```
 
 - [ ] **Step 2: Verify formatting, validation, and the full test suite**
