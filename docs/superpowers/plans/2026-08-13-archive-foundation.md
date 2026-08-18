@@ -362,7 +362,7 @@ def test_every_module_has_credential_free_tests():
 python3 -m pytest tests/test_repo_safety.py -v
 ```
 
-Expected: 8 passed, 1 skipped. `test_every_module_has_credential_free_tests` SKIPS because `modules/` does not exist yet; it activates in Task 3 when the first module lands. The other four PASS on the current repo — correct, since they are regression guards rather than drivers.
+Expected: 9 passed, 1 skipped. `test_every_module_has_credential_free_tests` SKIPS because `modules/` does not exist yet; it activates in Task 3 when the first module lands. The other four PASS on the current repo — correct, since they are regression guards rather than drivers.
 
 The suite must be green (skips included) at every commit. A knowingly-red test in the tree trains everyone to ignore red.
 
@@ -752,6 +752,97 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
     )
     error_message = "no Allow statement in ci_apply may grant the bare wildcard action"
   }
+
+  # iam:PassRole is the one IAM action ci_apply holds that is not a read, and
+  # iam:PassedToService is the only thing bounding it -- so the exact contents
+  # of that list are load-bearing in both directions.
+  #
+  # chatbot.amazonaws.com is required for THIS plan, not a later one:
+  # aws_chatbot_slack_channel_configuration passes cloud-hub-backup-chatbot to
+  # the Chatbot service, and Slack is this project's primary alert channel, so
+  # its absence made every CI-driven apply of envs/prod fail with AccessDenied
+  # on the default configuration. The role itself is authored in bootstrap, so
+  # granting the pass adds no escalation: ci_apply can neither create it nor
+  # rewrite what it may do.
+  #
+  # Set equality rather than contains(): an entry ADDED here widens what CI
+  # can hand a role to, which is exactly the regression the PassedToService
+  # condition exists to catch, and a containment check would wave it through.
+  #
+  # The statement is selected by its action rather than by a Sid because it
+  # has none. try(s.Action, []) is needed only because the Deny + NotAction
+  # statement later in the same document has no Action key at all, so a raw
+  # s.Action errors on it -- it does not soften the check: the [0] index below
+  # still errors, unmasked, if no statement grants iam:PassRole.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["iam:PassedToService"]
+      if contains(flatten([try(s.Action, [])]), "iam:PassRole")
+      ][0]])) == toset([
+      "ec2.amazonaws.com",
+      "states.amazonaws.com",
+      "batchoperations.s3.amazonaws.com",
+      "chatbot.amazonaws.com",
+    ])
+    error_message = "iam:PassRole must be gated to exactly these four services; chatbot.amazonaws.com is required for the Slack alert channel and must not be dropped"
+  }
+}
+
+# The Chatbot role lives here, in bootstrap, rather than in
+# modules/observability where it was first written. ci_apply holds no IAM
+# write action, so a role declared in a CI-applied module can never be
+# created -- the apply fails on iam:CreateRole. These runs pin the two halves
+# that make the move work: the role is gated on enable_chatbot, and its name
+# is exactly the one envs/prod constructs from account_id.
+run "chatbot_role_is_absent_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(aws_iam_role.chatbot) == 0
+    error_message = "the Chatbot role must not be created unless enable_chatbot is set"
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy_attachment.chatbot_readonly) == 0
+    error_message = "the Chatbot policy attachment must be gated alongside the role"
+  }
+}
+
+run "chatbot_role_is_created_when_enabled" {
+  command = plan
+
+  variables {
+    github_repository = "ReflectiveCloud/cloud-hub-bucket-backup"
+    account_id        = "123456789012"
+    aws_region        = "us-west-2"
+    enable_chatbot    = true
+  }
+
+  # envs/prod builds this ARN as
+  # "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-chatbot" rather than
+  # reading bootstrap's state, so the two agree only as long as the name here
+  # stays put. Renaming the role without renaming it there produces a plan
+  # that succeeds and an apply that hands Chatbot a role that does not exist.
+  assert {
+    condition     = aws_iam_role.chatbot[0].name == "cloud-hub-backup-chatbot"
+    error_message = "the Chatbot role name must stay cloud-hub-backup-chatbot: envs/prod constructs this ARN by name, and the cloud-hub-backup-* PassRole scope depends on the prefix"
+  }
+
+  assert {
+    condition     = aws_iam_role_policy_attachment.chatbot_readonly[0].policy_arn == "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
+    error_message = "Chatbot renders alarm context and must never hold more than CloudWatch read access"
+  }
+
+  # A service principal, not an account or a wildcard: only Chatbot itself may
+  # assume this role.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.chatbot_assume.json).Statement :
+      s.Principal.Service
+    ][0] == "chatbot.amazonaws.com"
+    error_message = "only the Chatbot service principal may assume the Chatbot role"
+  }
 }
 
 run "ci_apply_is_bounded_to_this_project" {
@@ -961,8 +1052,32 @@ variable "archive_bucket_name" {
     Name of the immutable archive bucket. The apply role's Deny on
     retention-weakening actions is scoped to exactly this bucket ARN, so a
     later task's separate log bucket keeps its own lifecycle rule.
+
+    MUST MATCH envs/prod's archive_bucket_name. ci_apply's entire S3 allowlist
+    and its immutability Deny derive from THIS copy, so a mismatch scopes CI's
+    permissions to a bucket that does not exist while leaving the real one
+    unprotected and unwritable. S3 bucket names are globally unique, so an
+    operator who has to pick a different name must change it in BOTH roots.
   EOT
   default     = "reflective-cloud-hub-archive"
+}
+
+variable "enable_chatbot" {
+  type        = bool
+  description = <<-EOT
+    Create the AWS Chatbot service role, cloud-hub-backup-chatbot.
+
+    Set true when envs/prod configures Slack (slack_workspace_id and
+    slack_channel_id). The role must exist before envs/prod is applied:
+    ci_apply holds no IAM write action at all -- bootstrap owns all IAM -- so
+    CI cannot create it, and aws_chatbot_slack_channel_configuration cannot be
+    created without it.
+
+    A single boolean rather than the two Slack IDs: bootstrap needs to know
+    only WHETHER Slack is in use, and duplicating the IDs across two roots
+    would create a second value that can silently disagree with envs/prod.
+  EOT
+  default     = false
 }
 ```
 
@@ -1203,6 +1318,13 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # escalation only existed while ci_apply could author the role it passed.
   # The later plan needs this to wire the runner, Step Functions and Batch
   # Operations roles to their services.
+  #
+  # chatbot.amazonaws.com is needed NOW, not by a later plan: creating
+  # aws_chatbot_slack_channel_configuration passes cloud-hub-backup-chatbot
+  # (declared below) to the Chatbot service, and without this entry a
+  # CI-driven apply of envs/prod with Slack configured fails with AccessDenied
+  # on iam:PassRole. The role it passes is authored here, in bootstrap, so
+  # ci_apply can neither create nor rewrite it.
   statement {
     effect    = "Allow"
     actions   = ["iam:PassRole"]
@@ -1211,7 +1333,12 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["ec2.amazonaws.com", "states.amazonaws.com", "batchoperations.s3.amazonaws.com"]
+      values = [
+        "ec2.amazonaws.com",
+        "states.amazonaws.com",
+        "batchoperations.s3.amazonaws.com",
+        "chatbot.amazonaws.com",
+      ]
     }
   }
 
@@ -1431,8 +1558,75 @@ resource "aws_iam_role_policy" "ci_apply_permissions" {
   policy = data.aws_iam_policy_document.ci_apply_permissions.json
 }
 
+# --- operational role 1 of 5: the Chatbot service role ----------------------
+#
+# This lives in bootstrap, not in modules/observability where it started, for
+# the same reason as the four roles still listed in the TODO block below:
+# ci_apply holds no IAM write action, so a role declared in a CI-applied
+# module fails at apply time with AccessDenied on iam:CreateRole. Slack is
+# this project's primary alert channel and envs/prod/terraform.tfvars.example
+# configures it by default, so that failure was on the default path, not an
+# edge case.
+#
+# Count-gated on a plain boolean rather than on the two Slack IDs: bootstrap
+# needs to know only whether Slack is in use, and copying the IDs here would
+# add a second source of truth that can drift from envs/prod's.
+data "aws_iam_policy_document" "chatbot_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["chatbot.amazonaws.com"]
+    }
+
+    # NO aws:SourceAccount / aws:SourceArn CONDITION HERE, DELIBERATELY.
+    #
+    # A Task 7 review flagged the missing confused-deputy condition as a minor
+    # to revisit here, and it was revisited. The question is not whether
+    # aws:SourceAccount is *supported* -- it is a global condition key, so it
+    # is valid in any trust policy. The question is whether the Chatbot service
+    # POPULATES it on this AssumeRole call, because StringEquals on a context
+    # key the caller never sets evaluates FALSE, which would deny Chatbot the
+    # role and stop every alert from reaching Slack. Silently, at runtime, long
+    # after a plan and an apply that both looked clean -- the exact failure
+    # class this project has already hit twice with Deny statements that passed
+    # every structural test.
+    #
+    # The evidence says it does not populate it. AWS ships a "Cross-service
+    # confused deputy prevention" topic in the security chapter of every
+    # service that sets these keys, naming the ones it sets; Chatbot's security
+    # chapter has no such topic, and no AWS-published Chatbot channel-role
+    # trust policy carries a Condition of any kind. Absence of documentation
+    # would be weak evidence on its own; absence of the specific page AWS
+    # publishes precisely for this is not.
+    #
+    # The residual risk is small: a Chatbot channel configuration can only
+    # reference a role in its OWN account, and creating one already requires
+    # iam:PassRole on that role, so there is no cross-account caller to
+    # confuse. Add the condition if AWS publishes that confused-deputy topic
+    # for Chatbot, and even then verify against a live configuration that
+    # alerts still arrive -- a passing plan proves nothing here.
+  }
+}
+
+resource "aws_iam_role" "chatbot" {
+  count              = var.enable_chatbot ? 1 : 0
+  name               = "cloud-hub-backup-chatbot"
+  description        = "Assumed by AWS Chatbot to render CloudWatch alarm context in Slack"
+  assume_role_policy = data.aws_iam_policy_document.chatbot_assume.json
+}
+
+# Read-only: Chatbot needs to render alarm context, never to change anything.
+resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
+  count      = var.enable_chatbot ? 1 : 0
+  role       = aws_iam_role.chatbot[0].name
+  policy_arn = "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
+}
+
 # ============================================================================
-# TODO (next plan): the operational roles belong HERE, in bootstrap.
+# The operational roles belong HERE, in bootstrap. 1 of 5 done, 4 TODO.
 # ============================================================================
 #
 # ci_apply no longer holds iam:CreateRole, iam:PutRolePolicy,
@@ -1443,25 +1637,38 @@ resource "aws_iam_role_policy" "ci_apply_permissions" {
 # declared in this file and applied by an administrator running bootstrap
 # directly, the same way the two CI roles are.
 #
-# The four roles the archive design needs, with the names ci_apply's
+# The archive design needs FIVE such roles, with the names ci_apply's
 # iam:PassRole condition and the cloud-hub-backup-* resource scope already
-# anticipate:
+# anticipate. The list was four when it was written; the Chatbot role was the
+# one that got missed, and it was missed because it was already declared --
+# in modules/observability, where CI could never have created it.
 #
-#   1. cloud-hub-backup-runner            -- EC2 instance role for the
+#   1. cloud-hub-backup-chatbot           -- IMPLEMENTED ABOVE, not pending.
+#                                            AWS Chatbot service role for
+#                                            Slack alert delivery
+#                                            (iam:PassedToService
+#                                            chatbot.amazonaws.com). Gated on
+#                                            var.enable_chatbot. This plan
+#                                            needs it; the four below do not
+#                                            exist yet.
+#   2. cloud-hub-backup-runner            -- EC2 instance role for the
 #                                            copy/verify runner
 #                                            (iam:PassedToService ec2.amazonaws.com)
-#   2. cloud-hub-backup-cleanup           -- tears down runner resources and
+#   3. cloud-hub-backup-cleanup           -- tears down runner resources and
 #                                            expired multipart uploads after a
 #                                            run
-#   3. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
+#   4. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
 #                                            (iam:PassedToService
 #                                            batchoperations.s3.amazonaws.com)
-#   4. cloud-hub-backup-step-functions    -- Step Functions state machine
+#   5. cloud-hub-backup-step-functions    -- Step Functions state machine
 #                                            execution role
 #                                            (iam:PassedToService states.amazonaws.com)
 #
-# Their permission sets are deliberately NOT guessed at here: they follow from
-# the copy/verify design that the next plan specifies, and inventing them now
+# TODO (next plan): roles 2-5.
+#
+# The permission sets of roles 2-5 are deliberately NOT guessed at here: they
+# follow from the copy/verify design that the next plan specifies, and
+# inventing them now
 # would bake in speculation that later has to be unpicked. When they are
 # added, ci_apply will also need the matching invoke actions
 # (ec2:RunInstances, states:StartExecution, s3control:CreateJob) -- those are
@@ -1487,6 +1694,16 @@ output "github_oidc_provider_arn" {
   value       = aws_iam_openid_connect_provider.github.arn
   description = "The OIDC provider trusted by both CI roles."
 }
+
+output "chatbot_role_arn" {
+  value       = one(aws_iam_role.chatbot[*].arn)
+  description = <<-EOT
+    The Chatbot service role, or null when enable_chatbot is false. Nothing
+    consumes this output -- envs/prod constructs the same ARN from account_id
+    rather than reading across roots -- so it exists to let an operator
+    confirm the two agree after applying bootstrap.
+  EOT
+}
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**
@@ -1495,7 +1712,7 @@ output "github_oidc_provider_arn" {
 cd bootstrap && tofu init && tofu test
 ```
 
-Expected: `Success! 5 passed, 0 failed.`
+Expected: `Success! 7 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the wildcard guard actually fires**
 
@@ -1511,7 +1728,7 @@ Expected: FAIL on **two** assertions — `apply role subject must be exactly the
 cd bootstrap && tofu test
 ```
 
-Expected: back to `Success! 5 passed`.
+Expected: back to `Success! 7 passed`.
 
 - [ ] **Step 6: Commit**
 
@@ -1603,7 +1820,10 @@ run "log_bucket_is_private_and_encrypted" {
   }
 
   assert {
-    # `rule` is a SET on this resource, so iterate rather than index.
+    # aws_s3_bucket_server_side_encryption_configuration's `rule` block is a
+    # set (unlike aws_s3_bucket_lifecycle_configuration's `rule`, which is a
+    # list), so it cannot be indexed by number -- hence the `for` expression
+    # rather than `.rule[0]`.
     condition = anytrue([
       for r in aws_s3_bucket_server_side_encryption_configuration.logs.rule :
       r.apply_server_side_encryption_by_default[0].sse_algorithm == "AES256"
@@ -2198,7 +2418,7 @@ output "snapshot_prefix" {
 cd modules/archive-bucket && tofu init && tofu test
 ```
 
-Expected: `Success! 5 passed, 0 failed.`
+Expected: `Success! 7 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the no-default-retention guard fires**
 
@@ -2295,7 +2515,7 @@ run "exactly_three_denies_with_expected_sids" {
   assert {
     condition = toset([
       for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement : s.Sid
-    ]) == toset([
+      ]) == toset([
       "DenyExcessiveRetention",
       "DenyDeleteExceptCleanupRole",
       "DenyInsecureTransport",
@@ -2768,6 +2988,7 @@ run "slack_channel_is_planned_when_configured" {
     alert_email        = ""
     slack_workspace_id = "T0123456"
     slack_channel_id   = "C0123456"
+    chatbot_role_arn   = "arn:aws:iam::123456789012:role/cloud-hub-backup-chatbot"
   }
 
   # Slack alone satisfies the channel precondition, so the plan succeeds and
@@ -2777,10 +2998,67 @@ run "slack_channel_is_planned_when_configured" {
     error_message = "Chatbot must be planned when both Slack IDs are supplied"
   }
 
+  # The role is created by bootstrap/ and passed in. This module must use the
+  # ARN it was given -- it used to create the role itself, which CI can never
+  # do, since the apply role holds no IAM write action.
+  assert {
+    condition     = aws_chatbot_slack_channel_configuration.alerts[0].iam_role_arn == "arn:aws:iam::123456789012:role/cloud-hub-backup-chatbot"
+    error_message = "the Chatbot configuration must use the role ARN supplied by the caller, not one this module creates"
+  }
+
   assert {
     condition     = length(aws_sns_topic_subscription.email) == 0
     error_message = "no email subscription should be planned without alert_email"
   }
+}
+
+# Slack IDs alone are not a working Slack channel. The IAM role Chatbot
+# assumes is created by bootstrap/ (enable_chatbot = true), because ci_apply
+# holds no IAM write action and so can never create a role. If an operator
+# sets the Slack IDs but bootstrap was applied without enable_chatbot, this
+# module must NOT plan a Chatbot binding: iam_role_arn would be empty, and the
+# apply would fail partway through on a configuration that planned cleanly.
+run "chatbot_is_not_planned_without_a_role_arn" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = "alerts@example.org"
+    slack_workspace_id = "T0123456"
+    slack_channel_id   = "C0123456"
+    chatbot_role_arn   = ""
+  }
+
+  assert {
+    condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 0
+    error_message = "Slack IDs without a chatbot_role_arn must not plan a Chatbot configuration; the role comes from bootstrap/, which CI cannot create"
+  }
+
+  # The email channel is unaffected -- this is a Chatbot gate, not a
+  # module-wide one. Without this the assertion above would also pass if the
+  # whole plan had quietly collapsed to nothing.
+  assert {
+    condition     = length(aws_sns_topic_subscription.email) == 1
+    error_message = "the email subscription must still be planned; only Chatbot is gated on the role ARN"
+  }
+}
+
+# The same configuration with no email is a topic with zero delivery paths --
+# the exact state the alert-channel precondition exists to prevent. It is
+# caught only because the precondition tests local.chatbot_enabled (which
+# includes the role ARN) rather than the two Slack IDs on their own.
+run "slack_without_a_role_arn_is_not_a_configured_channel" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = ""
+    slack_workspace_id = "T0123456"
+    slack_channel_id   = "C0123456"
+    chatbot_role_arn   = ""
+  }
+
+  expect_failures = [aws_sns_topic.alerts]
 }
 
 # The precondition lives on aws_sns_topic.alerts (an unconditional resource)
@@ -2846,6 +3124,22 @@ variable "slack_channel_id" {
   default     = ""
 }
 
+variable "chatbot_role_arn" {
+  type        = string
+  description = <<-EOT
+    ARN of the IAM role AWS Chatbot assumes to render alarm context. Created
+    by bootstrap/ (enable_chatbot = true), not by this module: the apply role
+    holds no IAM write action, so a role declared here could never be created
+    by CI.
+
+    Chatbot is configured only when this is set AND both Slack IDs are set.
+    Leaving it empty with Slack IDs present does not half-configure Chatbot --
+    it counts as no Slack channel at all, which the alert-channel precondition
+    then reports.
+  EOT
+  default     = ""
+}
+
 variable "tags" {
   type        = map(string)
   description = "Tags applied to created resources."
@@ -2866,6 +3160,16 @@ terraform {
   }
 }
 
+locals {
+  # The role ARN is part of the condition, not an afterthought. Chatbot cannot
+  # be created without a role, and the role is created by bootstrap/, not
+  # here -- so Slack IDs with no role ARN is an incomplete configuration, and
+  # planning a Chatbot binding against an empty iam_role_arn would fail at
+  # apply. Treating it as "Slack is not configured" makes the precondition
+  # below catch it as a missing channel instead.
+  chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != "" && var.chatbot_role_arn != ""
+}
+
 resource "aws_sns_topic" "alerts" {
   name = "cloud-hub-backup-alerts"
   tags = var.tags
@@ -2875,10 +3179,16 @@ resource "aws_sns_topic" "alerts" {
   # an unconditional resource -- on the count-gated email subscription it is
   # never evaluated in the one case that matters (count = 0 skips the
   # resource, and its lifecycle block, entirely).
+  #
+  # It tests local.chatbot_enabled rather than the Slack IDs alone, so that
+  # Slack IDs supplied without a chatbot_role_arn are reported here as a
+  # missing channel. Testing the IDs alone would let that configuration plan
+  # and apply cleanly with zero delivery paths -- precisely the silent state
+  # this precondition exists to prevent.
   lifecycle {
     precondition {
-      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
-      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
+      condition     = var.alert_email != "" || local.chatbot_enabled
+      error_message = "Configure at least one alert channel: alert_email, or all three of slack_workspace_id, slack_channel_id and chatbot_role_arn (the role comes from bootstrap/, applied with enable_chatbot = true)."
     }
   }
 }
@@ -2919,47 +3229,24 @@ resource "aws_cloudwatch_metric_alarm" "archive_empty" {
   tags = var.tags
 }
 
-locals {
-  chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != ""
-}
-
 # Requires a one-time Slack OAuth authorization in the AWS console. Both IDs
 # are identifiers, not credentials, so they are safe in a public repo.
+#
+# The IAM role this passes to Chatbot is NOT created here. It used to be, and
+# that was a defect: the apply role holds no IAM write action at all
+# (bootstrap owns all IAM), so a CI-driven apply of a root using this module
+# with Slack enabled failed with AccessDenied on iam:CreateRole. The role is
+# declared in bootstrap/main.tf and its ARN is passed in.
 resource "aws_chatbot_slack_channel_configuration" "alerts" {
   count = local.chatbot_enabled ? 1 : 0
 
   configuration_name = "cloud-hub-backup-alerts"
   slack_team_id      = var.slack_workspace_id
   slack_channel_id   = var.slack_channel_id
-  iam_role_arn       = aws_iam_role.chatbot[0].arn
+  iam_role_arn       = var.chatbot_role_arn
   sns_topic_arns     = [aws_sns_topic.alerts.arn]
 
   tags = var.tags
-}
-
-data "aws_iam_policy_document" "chatbot_assume" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["chatbot.amazonaws.com"]
-    }
-  }
-}
-
-resource "aws_iam_role" "chatbot" {
-  count              = local.chatbot_enabled ? 1 : 0
-  name               = "cloud-hub-backup-chatbot"
-  assume_role_policy = data.aws_iam_policy_document.chatbot_assume.json
-  tags               = var.tags
-}
-
-# Read-only: Chatbot needs to render alarm context, never to change anything.
-resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
-  count      = local.chatbot_enabled ? 1 : 0
-  role       = aws_iam_role.chatbot[0].name
-  policy_arn = "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
 }
 ```
 
@@ -2978,7 +3265,7 @@ output "alert_topic_arn" {
 cd modules/observability && tofu init && tofu test
 ```
 
-Expected: `Success! 5 passed, 0 failed.`
+Expected: `Success! 7 passed, 0 failed.`
 
 - [ ] **Step 5: Commit**
 
@@ -3113,6 +3400,19 @@ locals {
   # exists. An IAM ARN in a bucket policy does not require the principal to
   # exist at apply time.
   cleanup_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-cleanup"
+
+  # The Chatbot service role is created by bootstrap/, applied by an
+  # administrator with enable_chatbot = true. It cannot be created from here:
+  # the apply role holds no IAM write action, so CI would fail on
+  # iam:CreateRole. Constructed from account_id for the same reason as
+  # cleanup_role_arn above -- the name is fixed, so a cross-root data source
+  # or remote state lookup would buy nothing and couple two roots at plan
+  # time.
+  #
+  # Passed unconditionally. When the Slack IDs are empty the observability
+  # module's own gate turns Chatbot off regardless, so a second condition here
+  # would only add a place for the two to disagree.
+  chatbot_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-chatbot"
 }
 
 module "log_bucket" {
@@ -3139,6 +3439,7 @@ module "observability" {
   alert_email        = var.alert_email
   slack_workspace_id = var.slack_workspace_id
   slack_channel_id   = var.slack_channel_id
+  chatbot_role_arn   = local.chatbot_role_arn
 }
 ```
 
@@ -3174,9 +3475,19 @@ Create `envs/prod/terraform.tfvars.example`:
 
 account_id = "123456789012"
 
+# Must match the -var archive_bucket_name passed to bootstrap. CI's S3
+# allowlist and the archive-immutability Deny are scoped from BOOTSTRAP's
+# copy of this value, so setting it only here silently points those
+# permissions at the wrong bucket. See docs/bootstrap.md step 2.
+archive_bucket_name = "reflective-cloud-hub-archive"
+
 # Slack is the primary alert channel for this project. Both IDs are
 # identifiers, not credentials, so they are safe here — but the workspace must
-# be authorized once in the AWS console first (see docs/bootstrap.md step 4).
+# be authorized once in the AWS console first (see docs/bootstrap.md step 4),
+# and bootstrap must have been applied with enable_chatbot=true so the Chatbot
+# service role exists. Without that role the plan still succeeds — the role ARN
+# is built from account_id, so it is never empty — and the APPLY fails on
+# iam:PassRole/AccessDenied.
 slack_workspace_id = "T00000000"
 slack_channel_id   = "C00000000"
 
@@ -3209,7 +3520,7 @@ Expected: `Success! The configuration is valid.`
 
 Create `docs/bootstrap.md`:
 
-```markdown
+````markdown
 # One-time bootstrap
 
 Steps that cannot be automated, in order. Run them once with an
@@ -3236,15 +3547,43 @@ aws s3api put-bucket-versioning \
 
 ## 2. Apply the bootstrap module
 
-Creates the GitHub OIDC provider and the two CI roles.
+Creates the GitHub OIDC provider, the two CI roles, and — with
+`enable_chatbot=true` — the AWS Chatbot service role.
+
+> **`archive_bucket_name` must be identical here and in
+> `envs/prod/terraform.tfvars`.** CI's entire S3 permission scoping is derived
+> from **bootstrap's** copy: the apply role's allowlist and its
+> archive-immutability Deny are both built from this value. The two roots
+> declare the variable separately with matching defaults, and nothing checks
+> that they still agree. Set it explicitly in both places, so that changing it
+> in one is visibly incomplete. S3 bucket names are globally unique, so if
+> `reflective-cloud-hub-archive` is taken you *will* have to change it — and a
+> mismatch scopes CI to a bucket that does not exist while leaving the real one
+> both unprotected and unwritable by CI.
 
 ```bash
 cd bootstrap
 tofu init
-tofu apply -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup' -var 'account_id=<your-12-digit-account-id>'
+tofu apply \
+  -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup' \
+  -var 'account_id=<your-12-digit-account-id>' \
+  -var 'archive_bucket_name=reflective-cloud-hub-archive' \
+  -var 'enable_chatbot=true'
 ```
 
-Record the two role ARNs from the output.
+Record the two CI role ARNs from the output.
+
+`enable_chatbot=true` creates `cloud-hub-backup-chatbot`, the role AWS Chatbot
+assumes to render alarm context in Slack. It belongs here rather than in
+`envs/prod` because the apply role holds **no IAM write action at all** —
+bootstrap owns all IAM, so CI can never create a role. Pass
+`enable_chatbot=false` (the default) only if you are running email alerts
+alone; with Slack configured in `envs/prod` and the role absent, step 5 plans
+clean and its **apply** fails on `iam:PassRole`/`AccessDenied`.
+
+Confirm the role name matches what `envs/prod` constructs — the
+`chatbot_role_arn` output should read
+`arn:aws:iam::<account-id>:role/cloud-hub-backup-chatbot`.
 
 ## 3. Configure GitHub
 
@@ -3261,9 +3600,31 @@ expressed in OpenTofu. In the AWS console, open **Amazon Q Developer in chat
 applications**, add your Slack workspace, then note the workspace ID and the
 target channel ID. Put both in `terraform.tfvars`. Neither is a credential.
 
+This step needs `enable_chatbot=true` in step 2. `envs/prod` builds the role ARN
+from `account_id`, which is always set, so a missing role is **not** caught at
+plan time — step 5 plans clean and the *apply* fails on
+`iam:PassRole`/`AccessDenied`. (The observability module's own guard treats an
+empty `chatbot_role_arn` as no channel, but no `envs/prod` configuration reaches
+it; it protects other callers of the module.)
+
+> **Run the first apply as an administrator, not through CI.** Creating a
+> channel configuration makes AWS auto-create the `AWSServiceRoleForAWSChatbot`
+> service-linked role, which needs `iam:CreateServiceLinkedRole` —
+> deliberately absent from `ci_apply`, which holds no IAM write action. Do not
+> add it. If that permission is missing when the configuration is created, the
+> failure is not a clean `AccessDenied`: the channel configuration can be
+> created inside AWS while remaining invisible to the console, the CLI and
+> OpenTofu state, and every later apply then fails with `ConflictException` —
+> including after the permissions are fixed
+> (terraform-provider-aws issue #41183). That is a stuck state needing manual
+> cleanup by AWS Support, not a transient error. Do not retry into it.
+
 Skip this entirely to rely on the email subscription alone.
 
 ## 5. Apply the archive foundation
+
+Set `archive_bucket_name` in `terraform.tfvars` to the same value passed to
+bootstrap in step 2 (see the note there).
 
 ```bash
 cd envs/prod
@@ -3275,7 +3636,7 @@ tofu apply
 
 Confirm the SNS subscription email that AWS sends, or no alarms will reach
 you.
-```
+````
 
 - [ ] **Step 4: STOP — hand back to the human partner**
 
