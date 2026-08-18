@@ -3115,8 +3115,14 @@ tofu fmt -recursive -check && python3 -m pytest tests/ -v
 Expected: formatting clean; all pytest tests pass, including that every module ships credential-free tests.
 
 ```bash
-cd envs/prod && tofu init && tofu validate
+cd envs/prod && tofu init -backend=false && tofu validate
 ```
+
+`-backend=false` matters here. `envs/prod` declares an **S3 backend**, so a
+plain `tofu init` contacts AWS to reach the state bucket. On a machine with
+live credentials that succeeds and touches real state, which is not what a
+validation step should do. `-backend=false` initialises providers and modules
+for validation and leaves the backend alone.
 
 Expected: `Success! The configuration is valid.`
 
