@@ -2462,6 +2462,32 @@ Expected: log bucket, archive bucket, secret container, SNS topic and alarm crea
 
 Prerequisite: `reflective-opentofu-state` must have versioning enabled first (see `docs/bootstrap.md` step 1).
 
+> **This apply is the real test of every Deny statement on the CI roles, and it must be watched.**
+>
+> Task 2's tests assert the *shape* of an IAM policy — which statements exist,
+> which actions and conditions they carry. No structural test can tell you
+> whether a Deny blocks a call the design actually needs, because that is a
+> runtime authorization question. A Deny that breaks a legitimate operation
+> passes every test in the suite.
+>
+> That is not hypothetical. It happened twice while building Task 2: a Deny on
+> object reads blocked `tofu plan` from reading remote state, and a Deny on
+> `s3:PutBucketVersioning` made the archive module unappliable. Both were found
+> by reasoning, not by tests, and only after they had been committed.
+>
+> So treat this first apply as the verification pass for all of it. Run it with
+> an administrator identity and read the output rather than walking away. Any
+> `AccessDenied` naming an `s3:*`, `iam:*`, `sns:*` or `cloudwatch:*` action is
+> a CI-role Deny that is too broad — record the exact action and resource from
+> the error, then narrow that statement rather than widening the allowlist.
+>
+> One denial is already predicted for the next plan rather than this one:
+> `s3:CreateJob` takes no resource ARN, so `DenyS3OutsideProjectScope` blocks
+> it. The Batch Operations task will also need `s3:DescribeJob`,
+> `s3:UpdateJobStatus` and `s3:UpdateJobPriority` on
+> `arn:aws:s3:<region>:<account>:job/*`. The fix is a job-ARN allowlist entry
+> plus a one-action exception — not a wider bucket allowlist.
+
 - [ ] **Step 5: Verify the live bucket, not the plan**
 
 Plan assertions used mocked providers. These commands check reality:
