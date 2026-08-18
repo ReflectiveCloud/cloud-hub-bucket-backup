@@ -90,3 +90,43 @@ run "chatbot_is_optional" {
     error_message = "Chatbot must only be created when Slack IDs are supplied"
   }
 }
+
+run "slack_channel_is_planned_when_configured" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = ""
+    slack_workspace_id = "T0123456"
+    slack_channel_id   = "C0123456"
+  }
+
+  # Slack alone satisfies the channel precondition, so the plan succeeds and
+  # Chatbot is planned even though no email address was supplied.
+  assert {
+    condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 1
+    error_message = "Chatbot must be planned when both Slack IDs are supplied"
+  }
+
+  assert {
+    condition     = length(aws_sns_topic_subscription.email) == 0
+    error_message = "no email subscription should be planned without alert_email"
+  }
+}
+
+# The precondition lives on aws_sns_topic.alerts (an unconditional resource)
+# precisely so it is evaluated even when the email subscription's count is 0.
+# Placing it on the count-gated subscription instead would make it inert in
+# exactly this case, letting a no-channel configuration ship silently.
+run "no_channel_configured_fails_the_plan" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = ""
+    slack_workspace_id = ""
+    slack_channel_id   = ""
+  }
+
+  expect_failures = [aws_sns_topic.alerts]
+}

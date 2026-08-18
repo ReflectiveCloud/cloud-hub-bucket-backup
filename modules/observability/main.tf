@@ -11,6 +11,18 @@ terraform {
 resource "aws_sns_topic" "alerts" {
   name = "cloud-hub-backup-alerts"
   tags = var.tags
+
+  # An alert topic with no subscriber is worse than no topic: it looks
+  # configured while every alarm goes nowhere. This precondition must live on
+  # an unconditional resource -- on the count-gated email subscription it is
+  # never evaluated in the one case that matters (count = 0 skips the
+  # resource, and its lifecycle block, entirely).
+  lifecycle {
+    precondition {
+      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
+      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
+    }
+  }
 }
 
 resource "aws_sns_topic_subscription" "email" {
@@ -19,15 +31,6 @@ resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = var.alert_email
-
-  # An alert topic nobody is subscribed to is worse than no topic, because it
-  # looks configured. Fail the plan rather than ship a silent alarm path.
-  lifecycle {
-    precondition {
-      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
-      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
-    }
-  }
 }
 
 # An empty archive is the highest-severity failure. S3 daily storage metrics
