@@ -35,6 +35,30 @@ variable "archive_bucket_name" {
     Name of the immutable archive bucket. The apply role's Deny on
     retention-weakening actions is scoped to exactly this bucket ARN, so a
     later task's separate log bucket keeps its own lifecycle rule.
+
+    MUST MATCH envs/prod's archive_bucket_name. ci_apply's entire S3 allowlist
+    and its immutability Deny derive from THIS copy, so a mismatch scopes CI's
+    permissions to a bucket that does not exist while leaving the real one
+    unprotected and unwritable. S3 bucket names are globally unique, so an
+    operator who has to pick a different name must change it in BOTH roots.
   EOT
   default     = "reflective-cloud-hub-archive"
+}
+
+variable "enable_chatbot" {
+  type        = bool
+  description = <<-EOT
+    Create the AWS Chatbot service role, cloud-hub-backup-chatbot.
+
+    Set true when envs/prod configures Slack (slack_workspace_id and
+    slack_channel_id). The role must exist before envs/prod is applied:
+    ci_apply holds no IAM write action at all -- bootstrap owns all IAM -- so
+    CI cannot create it, and aws_chatbot_slack_channel_configuration cannot be
+    created without it.
+
+    A single boolean rather than the two Slack IDs: bootstrap needs to know
+    only WHETHER Slack is in use, and duplicating the IDs across two roots
+    would create a second value that can silently disagree with envs/prod.
+  EOT
+  default     = false
 }

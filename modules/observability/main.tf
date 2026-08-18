@@ -8,6 +8,16 @@ terraform {
   }
 }
 
+locals {
+  # The role ARN is part of the condition, not an afterthought. Chatbot cannot
+  # be created without a role, and the role is created by bootstrap/, not
+  # here -- so Slack IDs with no role ARN is an incomplete configuration, and
+  # planning a Chatbot binding against an empty iam_role_arn would fail at
+  # apply. Treating it as "Slack is not configured" makes the precondition
+  # below catch it as a missing channel instead.
+  chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != "" && var.chatbot_role_arn != ""
+}
+
 resource "aws_sns_topic" "alerts" {
   name = "cloud-hub-backup-alerts"
   tags = var.tags
@@ -17,10 +27,16 @@ resource "aws_sns_topic" "alerts" {
   # an unconditional resource -- on the count-gated email subscription it is
   # never evaluated in the one case that matters (count = 0 skips the
   # resource, and its lifecycle block, entirely).
+  #
+  # It tests local.chatbot_enabled rather than the Slack IDs alone, so that
+  # Slack IDs supplied without a chatbot_role_arn are reported here as a
+  # missing channel. Testing the IDs alone would let that configuration plan
+  # and apply cleanly with zero delivery paths -- precisely the silent state
+  # this precondition exists to prevent.
   lifecycle {
     precondition {
-      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
-      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
+      condition     = var.alert_email != "" || local.chatbot_enabled
+      error_message = "Configure at least one alert channel: alert_email, or all three of slack_workspace_id, slack_channel_id and chatbot_role_arn (the role comes from bootstrap/, applied with enable_chatbot = true)."
     }
   }
 }
@@ -61,45 +77,22 @@ resource "aws_cloudwatch_metric_alarm" "archive_empty" {
   tags = var.tags
 }
 
-locals {
-  chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != ""
-}
-
 # Requires a one-time Slack OAuth authorization in the AWS console. Both IDs
 # are identifiers, not credentials, so they are safe in a public repo.
+#
+# The IAM role this passes to Chatbot is NOT created here. It used to be, and
+# that was a defect: the apply role holds no IAM write action at all
+# (bootstrap owns all IAM), so a CI-driven apply of a root using this module
+# with Slack enabled failed with AccessDenied on iam:CreateRole. The role is
+# declared in bootstrap/main.tf and its ARN is passed in.
 resource "aws_chatbot_slack_channel_configuration" "alerts" {
   count = local.chatbot_enabled ? 1 : 0
 
   configuration_name = "cloud-hub-backup-alerts"
   slack_team_id      = var.slack_workspace_id
   slack_channel_id   = var.slack_channel_id
-  iam_role_arn       = aws_iam_role.chatbot[0].arn
+  iam_role_arn       = var.chatbot_role_arn
   sns_topic_arns     = [aws_sns_topic.alerts.arn]
 
   tags = var.tags
-}
-
-data "aws_iam_policy_document" "chatbot_assume" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["chatbot.amazonaws.com"]
-    }
-  }
-}
-
-resource "aws_iam_role" "chatbot" {
-  count              = local.chatbot_enabled ? 1 : 0
-  name               = "cloud-hub-backup-chatbot"
-  assume_role_policy = data.aws_iam_policy_document.chatbot_assume.json
-  tags               = var.tags
-}
-
-# Read-only: Chatbot needs to render alarm context, never to change anything.
-resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
-  count      = local.chatbot_enabled ? 1 : 0
-  role       = aws_iam_role.chatbot[0].name
-  policy_arn = "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
 }

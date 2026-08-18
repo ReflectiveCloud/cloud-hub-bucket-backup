@@ -27,6 +27,19 @@ locals {
   # exists. An IAM ARN in a bucket policy does not require the principal to
   # exist at apply time.
   cleanup_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-cleanup"
+
+  # The Chatbot service role is created by bootstrap/, applied by an
+  # administrator with enable_chatbot = true. It cannot be created from here:
+  # the apply role holds no IAM write action, so CI would fail on
+  # iam:CreateRole. Constructed from account_id for the same reason as
+  # cleanup_role_arn above -- the name is fixed, so a cross-root data source
+  # or remote state lookup would buy nothing and couple two roots at plan
+  # time.
+  #
+  # Passed unconditionally. When the Slack IDs are empty the observability
+  # module's own gate turns Chatbot off regardless, so a second condition here
+  # would only add a place for the two to disagree.
+  chatbot_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-chatbot"
 }
 
 module "log_bucket" {
@@ -53,4 +66,5 @@ module "observability" {
   alert_email        = var.alert_email
   slack_workspace_id = var.slack_workspace_id
   slack_channel_id   = var.slack_channel_id
+  chatbot_role_arn   = local.chatbot_role_arn
 }

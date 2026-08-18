@@ -24,15 +24,43 @@ aws s3api put-bucket-versioning \
 
 ## 2. Apply the bootstrap module
 
-Creates the GitHub OIDC provider and the two CI roles.
+Creates the GitHub OIDC provider, the two CI roles, and — with
+`enable_chatbot=true` — the AWS Chatbot service role.
+
+> **`archive_bucket_name` must be identical here and in
+> `envs/prod/terraform.tfvars`.** CI's entire S3 permission scoping is derived
+> from **bootstrap's** copy: the apply role's allowlist and its
+> archive-immutability Deny are both built from this value. The two roots
+> declare the variable separately with matching defaults, and nothing checks
+> that they still agree. Set it explicitly in both places, so that changing it
+> in one is visibly incomplete. S3 bucket names are globally unique, so if
+> `reflective-cloud-hub-archive` is taken you *will* have to change it — and a
+> mismatch scopes CI to a bucket that does not exist while leaving the real one
+> both unprotected and unwritable by CI.
 
 ```bash
 cd bootstrap
 tofu init
-tofu apply -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup' -var 'account_id=<your-12-digit-account-id>'
+tofu apply \
+  -var 'github_repository=ReflectiveCloud/cloud-hub-bucket-backup' \
+  -var 'account_id=<your-12-digit-account-id>' \
+  -var 'archive_bucket_name=reflective-cloud-hub-archive' \
+  -var 'enable_chatbot=true'
 ```
 
-Record the two role ARNs from the output.
+Record the two CI role ARNs from the output.
+
+`enable_chatbot=true` creates `cloud-hub-backup-chatbot`, the role AWS Chatbot
+assumes to render alarm context in Slack. It belongs here rather than in
+`envs/prod` because the apply role holds **no IAM write action at all** —
+bootstrap owns all IAM, so CI can never create a role. Pass
+`enable_chatbot=false` (the default) only if you are running email alerts
+alone; with Slack configured in `envs/prod` and the role absent, step 5 fails
+on `iam:PassRole`/`AccessDenied`.
+
+Confirm the role name matches what `envs/prod` constructs — the
+`chatbot_role_arn` output should read
+`arn:aws:iam::<account-id>:role/cloud-hub-backup-chatbot`.
 
 ## 3. Configure GitHub
 
@@ -49,9 +77,16 @@ expressed in OpenTofu. In the AWS console, open **Amazon Q Developer in chat
 applications**, add your Slack workspace, then note the workspace ID and the
 target channel ID. Put both in `terraform.tfvars`. Neither is a credential.
 
+This step needs `enable_chatbot=true` in step 2. Slack IDs without that role
+are treated as *no channel configured*, and the plan fails the alert-channel
+precondition rather than applying a Chatbot binding that could never work.
+
 Skip this entirely to rely on the email subscription alone.
 
 ## 5. Apply the archive foundation
+
+Set `archive_bucket_name` in `terraform.tfvars` to the same value passed to
+bootstrap in step 2 (see the note there).
 
 ```bash
 cd envs/prod

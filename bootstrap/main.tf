@@ -232,6 +232,13 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # escalation only existed while ci_apply could author the role it passed.
   # The later plan needs this to wire the runner, Step Functions and Batch
   # Operations roles to their services.
+  #
+  # chatbot.amazonaws.com is needed NOW, not by a later plan: creating
+  # aws_chatbot_slack_channel_configuration passes cloud-hub-backup-chatbot
+  # (declared below) to the Chatbot service, and without this entry a
+  # CI-driven apply of envs/prod with Slack configured fails with AccessDenied
+  # on iam:PassRole. The role it passes is authored here, in bootstrap, so
+  # ci_apply can neither create nor rewrite it.
   statement {
     effect    = "Allow"
     actions   = ["iam:PassRole"]
@@ -240,7 +247,12 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["ec2.amazonaws.com", "states.amazonaws.com", "batchoperations.s3.amazonaws.com"]
+      values = [
+        "ec2.amazonaws.com",
+        "states.amazonaws.com",
+        "batchoperations.s3.amazonaws.com",
+        "chatbot.amazonaws.com",
+      ]
     }
   }
 
@@ -460,8 +472,66 @@ resource "aws_iam_role_policy" "ci_apply_permissions" {
   policy = data.aws_iam_policy_document.ci_apply_permissions.json
 }
 
+# --- operational role 1 of 5: the Chatbot service role ----------------------
+#
+# This lives in bootstrap, not in modules/observability where it started, for
+# the same reason as the four roles still listed in the TODO block below:
+# ci_apply holds no IAM write action, so a role declared in a CI-applied
+# module fails at apply time with AccessDenied on iam:CreateRole. Slack is
+# this project's primary alert channel and envs/prod/terraform.tfvars.example
+# configures it by default, so that failure was on the default path, not an
+# edge case.
+#
+# Count-gated on a plain boolean rather than on the two Slack IDs: bootstrap
+# needs to know only whether Slack is in use, and copying the IDs here would
+# add a second source of truth that can drift from envs/prod's.
+data "aws_iam_policy_document" "chatbot_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["chatbot.amazonaws.com"]
+    }
+
+    # NO aws:SourceAccount / aws:SourceArn CONDITION HERE, DELIBERATELY.
+    #
+    # A Task 7 review flagged the missing confused-deputy condition as a minor
+    # to revisit here, and it was revisited: AWS does not document that the
+    # Chatbot service populates aws:SourceAccount on this AssumeRole call, and
+    # the Chatbot IAM guide states the service defines no service-specific
+    # condition keys. StringEquals on a context key the caller never sets
+    # evaluates FALSE, which would deny Chatbot the role and stop every alert
+    # from reaching Slack -- and it would do so silently, at runtime, long
+    # after a plan and an apply that both looked clean. That is the exact
+    # failure class this project has already hit twice with Deny statements
+    # that passed every structural test.
+    #
+    # The residual risk is small: a Chatbot channel configuration can only
+    # reference a role in its OWN account, and creating one already requires
+    # iam:PassRole on that role, so there is no cross-account caller to
+    # confuse. Add the condition only once AWS documents that Chatbot supplies
+    # the key, and verify against a live configuration before trusting it.
+  }
+}
+
+resource "aws_iam_role" "chatbot" {
+  count              = var.enable_chatbot ? 1 : 0
+  name               = "cloud-hub-backup-chatbot"
+  description        = "Assumed by AWS Chatbot to render CloudWatch alarm context in Slack"
+  assume_role_policy = data.aws_iam_policy_document.chatbot_assume.json
+}
+
+# Read-only: Chatbot needs to render alarm context, never to change anything.
+resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
+  count      = var.enable_chatbot ? 1 : 0
+  role       = aws_iam_role.chatbot[0].name
+  policy_arn = "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
+}
+
 # ============================================================================
-# TODO (next plan): the operational roles belong HERE, in bootstrap.
+# The operational roles belong HERE, in bootstrap. 1 of 5 done, 4 TODO.
 # ============================================================================
 #
 # ci_apply no longer holds iam:CreateRole, iam:PutRolePolicy,
@@ -472,25 +542,38 @@ resource "aws_iam_role_policy" "ci_apply_permissions" {
 # declared in this file and applied by an administrator running bootstrap
 # directly, the same way the two CI roles are.
 #
-# The four roles the archive design needs, with the names ci_apply's
+# The archive design needs FIVE such roles, with the names ci_apply's
 # iam:PassRole condition and the cloud-hub-backup-* resource scope already
-# anticipate:
+# anticipate. The list was four when it was written; the Chatbot role was the
+# one that got missed, and it was missed because it was already declared --
+# in modules/observability, where CI could never have created it.
 #
-#   1. cloud-hub-backup-runner            -- EC2 instance role for the
+#   1. cloud-hub-backup-chatbot           -- IMPLEMENTED ABOVE, not pending.
+#                                            AWS Chatbot service role for
+#                                            Slack alert delivery
+#                                            (iam:PassedToService
+#                                            chatbot.amazonaws.com). Gated on
+#                                            var.enable_chatbot. This plan
+#                                            needs it; the four below do not
+#                                            exist yet.
+#   2. cloud-hub-backup-runner            -- EC2 instance role for the
 #                                            copy/verify runner
 #                                            (iam:PassedToService ec2.amazonaws.com)
-#   2. cloud-hub-backup-cleanup           -- tears down runner resources and
+#   3. cloud-hub-backup-cleanup           -- tears down runner resources and
 #                                            expired multipart uploads after a
 #                                            run
-#   3. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
+#   4. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
 #                                            (iam:PassedToService
 #                                            batchoperations.s3.amazonaws.com)
-#   4. cloud-hub-backup-step-functions    -- Step Functions state machine
+#   5. cloud-hub-backup-step-functions    -- Step Functions state machine
 #                                            execution role
 #                                            (iam:PassedToService states.amazonaws.com)
 #
-# Their permission sets are deliberately NOT guessed at here: they follow from
-# the copy/verify design that the next plan specifies, and inventing them now
+# TODO (next plan): roles 2-5.
+#
+# The permission sets of roles 2-5 are deliberately NOT guessed at here: they
+# follow from the copy/verify design that the next plan specifies, and
+# inventing them now
 # would bake in speculation that later has to be unpicked. When they are
 # added, ci_apply will also need the matching invoke actions
 # (ec2:RunInstances, states:StartExecution, s3control:CreateJob) -- those are

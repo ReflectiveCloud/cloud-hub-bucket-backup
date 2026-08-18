@@ -12,3 +12,13 @@ output "github_oidc_provider_arn" {
   value       = aws_iam_openid_connect_provider.github.arn
   description = "The OIDC provider trusted by both CI roles."
 }
+
+output "chatbot_role_arn" {
+  value       = one(aws_iam_role.chatbot[*].arn)
+  description = <<-EOT
+    The Chatbot service role, or null when enable_chatbot is false. Nothing
+    consumes this output -- envs/prod constructs the same ARN from account_id
+    rather than reading across roots -- so it exists to let an operator
+    confirm the two agree after applying bootstrap.
+  EOT
+}

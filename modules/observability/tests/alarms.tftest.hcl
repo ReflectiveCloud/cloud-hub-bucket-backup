@@ -99,6 +99,7 @@ run "slack_channel_is_planned_when_configured" {
     alert_email        = ""
     slack_workspace_id = "T0123456"
     slack_channel_id   = "C0123456"
+    chatbot_role_arn   = "arn:aws:iam::123456789012:role/cloud-hub-backup-chatbot"
   }
 
   # Slack alone satisfies the channel precondition, so the plan succeeds and
@@ -108,10 +109,67 @@ run "slack_channel_is_planned_when_configured" {
     error_message = "Chatbot must be planned when both Slack IDs are supplied"
   }
 
+  # The role is created by bootstrap/ and passed in. This module must use the
+  # ARN it was given -- it used to create the role itself, which CI can never
+  # do, since the apply role holds no IAM write action.
+  assert {
+    condition     = aws_chatbot_slack_channel_configuration.alerts[0].iam_role_arn == "arn:aws:iam::123456789012:role/cloud-hub-backup-chatbot"
+    error_message = "the Chatbot configuration must use the role ARN supplied by the caller, not one this module creates"
+  }
+
   assert {
     condition     = length(aws_sns_topic_subscription.email) == 0
     error_message = "no email subscription should be planned without alert_email"
   }
+}
+
+# Slack IDs alone are not a working Slack channel. The IAM role Chatbot
+# assumes is created by bootstrap/ (enable_chatbot = true), because ci_apply
+# holds no IAM write action and so can never create a role. If an operator
+# sets the Slack IDs but bootstrap was applied without enable_chatbot, this
+# module must NOT plan a Chatbot binding: iam_role_arn would be empty, and the
+# apply would fail partway through on a configuration that planned cleanly.
+run "chatbot_is_not_planned_without_a_role_arn" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = "alerts@example.org"
+    slack_workspace_id = "T0123456"
+    slack_channel_id   = "C0123456"
+    chatbot_role_arn   = ""
+  }
+
+  assert {
+    condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 0
+    error_message = "Slack IDs without a chatbot_role_arn must not plan a Chatbot configuration; the role comes from bootstrap/, which CI cannot create"
+  }
+
+  # The email channel is unaffected -- this is a Chatbot gate, not a
+  # module-wide one. Without this the assertion above would also pass if the
+  # whole plan had quietly collapsed to nothing.
+  assert {
+    condition     = length(aws_sns_topic_subscription.email) == 1
+    error_message = "the email subscription must still be planned; only Chatbot is gated on the role ARN"
+  }
+}
+
+# The same configuration with no email is a topic with zero delivery paths --
+# the exact state the alert-channel precondition exists to prevent. It is
+# caught only because the precondition tests local.chatbot_enabled (which
+# includes the role ARN) rather than the two Slack IDs on their own.
+run "slack_without_a_role_arn_is_not_a_configured_channel" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = ""
+    slack_workspace_id = "T0123456"
+    slack_channel_id   = "C0123456"
+    chatbot_role_arn   = ""
+  }
+
+  expect_failures = [aws_sns_topic.alerts]
 }
 
 # The precondition lives on aws_sns_topic.alerts (an unconditional resource)

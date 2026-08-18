@@ -265,6 +265,97 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
     )
     error_message = "no Allow statement in ci_apply may grant the bare wildcard action"
   }
+
+  # iam:PassRole is the one IAM action ci_apply holds that is not a read, and
+  # iam:PassedToService is the only thing bounding it -- so the exact contents
+  # of that list are load-bearing in both directions.
+  #
+  # chatbot.amazonaws.com is required for THIS plan, not a later one:
+  # aws_chatbot_slack_channel_configuration passes cloud-hub-backup-chatbot to
+  # the Chatbot service, and Slack is this project's primary alert channel, so
+  # its absence made every CI-driven apply of envs/prod fail with AccessDenied
+  # on the default configuration. The role itself is authored in bootstrap, so
+  # granting the pass adds no escalation: ci_apply can neither create it nor
+  # rewrite what it may do.
+  #
+  # Set equality rather than contains(): an entry ADDED here widens what CI
+  # can hand a role to, which is exactly the regression the PassedToService
+  # condition exists to catch, and a containment check would wave it through.
+  #
+  # The statement is selected by its action rather than by a Sid because it
+  # has none. try(s.Action, []) is needed only because the Deny + NotAction
+  # statement later in the same document has no Action key at all, so a raw
+  # s.Action errors on it -- it does not soften the check: the [0] index below
+  # still errors, unmasked, if no statement grants iam:PassRole.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["iam:PassedToService"]
+      if contains(flatten([try(s.Action, [])]), "iam:PassRole")
+      ][0]])) == toset([
+      "ec2.amazonaws.com",
+      "states.amazonaws.com",
+      "batchoperations.s3.amazonaws.com",
+      "chatbot.amazonaws.com",
+    ])
+    error_message = "iam:PassRole must be gated to exactly these four services; chatbot.amazonaws.com is required for the Slack alert channel and must not be dropped"
+  }
+}
+
+# The Chatbot role lives here, in bootstrap, rather than in
+# modules/observability where it was first written. ci_apply holds no IAM
+# write action, so a role declared in a CI-applied module can never be
+# created -- the apply fails on iam:CreateRole. These runs pin the two halves
+# that make the move work: the role is gated on enable_chatbot, and its name
+# is exactly the one envs/prod constructs from account_id.
+run "chatbot_role_is_absent_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(aws_iam_role.chatbot) == 0
+    error_message = "the Chatbot role must not be created unless enable_chatbot is set"
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy_attachment.chatbot_readonly) == 0
+    error_message = "the Chatbot policy attachment must be gated alongside the role"
+  }
+}
+
+run "chatbot_role_is_created_when_enabled" {
+  command = plan
+
+  variables {
+    github_repository = "ReflectiveCloud/cloud-hub-bucket-backup"
+    account_id        = "123456789012"
+    aws_region        = "us-west-2"
+    enable_chatbot    = true
+  }
+
+  # envs/prod builds this ARN as
+  # "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-chatbot" rather than
+  # reading bootstrap's state, so the two agree only as long as the name here
+  # stays put. Renaming the role without renaming it there produces a plan
+  # that succeeds and an apply that hands Chatbot a role that does not exist.
+  assert {
+    condition     = aws_iam_role.chatbot[0].name == "cloud-hub-backup-chatbot"
+    error_message = "the Chatbot role name must stay cloud-hub-backup-chatbot: envs/prod constructs this ARN by name, and the cloud-hub-backup-* PassRole scope depends on the prefix"
+  }
+
+  assert {
+    condition     = aws_iam_role_policy_attachment.chatbot_readonly[0].policy_arn == "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
+    error_message = "Chatbot renders alarm context and must never hold more than CloudWatch read access"
+  }
+
+  # A service principal, not an account or a wildcard: only Chatbot itself may
+  # assume this role.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.chatbot_assume.json).Statement :
+      s.Principal.Service
+    ][0] == "chatbot.amazonaws.com"
+    error_message = "only the Chatbot service principal may assume the Chatbot role"
+  }
 }
 
 run "ci_apply_is_bounded_to_this_project" {

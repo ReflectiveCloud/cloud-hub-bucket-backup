@@ -30,6 +30,22 @@ variable "slack_channel_id" {
   default     = ""
 }
 
+variable "chatbot_role_arn" {
+  type        = string
+  description = <<-EOT
+    ARN of the IAM role AWS Chatbot assumes to render alarm context. Created
+    by bootstrap/ (enable_chatbot = true), not by this module: the apply role
+    holds no IAM write action, so a role declared here could never be created
+    by CI.
+
+    Chatbot is configured only when this is set AND both Slack IDs are set.
+    Leaving it empty with Slack IDs present does not half-configure Chatbot --
+    it counts as no Slack channel at all, which the alert-channel precondition
+    then reports.
+  EOT
+  default     = ""
+}
+
 variable "tags" {
   type        = map(string)
   description = "Tags applied to created resources."

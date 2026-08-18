@@ -3,9 +3,18 @@
 
 account_id = "123456789012"
 
+# Must match the -var archive_bucket_name passed to bootstrap. CI's S3
+# allowlist and the archive-immutability Deny are scoped from BOOTSTRAP's
+# copy of this value, so setting it only here silently points those
+# permissions at the wrong bucket. See docs/bootstrap.md step 2.
+archive_bucket_name = "reflective-cloud-hub-archive"
+
 # Slack is the primary alert channel for this project. Both IDs are
 # identifiers, not credentials, so they are safe here — but the workspace must
-# be authorized once in the AWS console first (see docs/bootstrap.md step 4).
+# be authorized once in the AWS console first (see docs/bootstrap.md step 4),
+# and bootstrap must have been applied with enable_chatbot=true so the Chatbot
+# service role exists. Without that role these IDs count as no channel at all
+# and the plan fails the alert-channel precondition.
 slack_workspace_id = "T00000000"
 slack_channel_id   = "C00000000"
 
