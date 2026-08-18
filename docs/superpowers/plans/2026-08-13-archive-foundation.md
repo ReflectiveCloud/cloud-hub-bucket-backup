@@ -2646,6 +2646,20 @@ run "empty_archive_alarm_is_correct" {
 run "alarm_notifies_the_topic" {
   command = plan
 
+  # aws_sns_topic.alerts.arn cannot be known until apply. The AWS provider
+  # SDK marks a whole TypeSet attribute (alarm_actions here) as unknown the
+  # instant any one element is unknown, so length() has nothing to evaluate
+  # against a real, un-applied topic. override_resource (not mock_provider)
+  # supplies a concrete ARN for this one resource so the assertion is
+  # evaluable, while the alarm itself and every other resource in the plan
+  # still go through the real, un-mocked provider.
+  override_resource {
+    target = aws_sns_topic.alerts
+    values = {
+      arn = "arn:aws:sns:us-west-2:123456789012:cloud-hub-backup-alerts"
+    }
+  }
+
   assert {
     condition     = length(aws_cloudwatch_metric_alarm.archive_empty.alarm_actions) == 1
     error_message = "alarm must publish to the alert topic"
@@ -2665,6 +2679,46 @@ run "chatbot_is_optional" {
     condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 0
     error_message = "Chatbot must only be created when Slack IDs are supplied"
   }
+}
+
+run "slack_channel_is_planned_when_configured" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = ""
+    slack_workspace_id = "T0123456"
+    slack_channel_id   = "C0123456"
+  }
+
+  # Slack alone satisfies the channel precondition, so the plan succeeds and
+  # Chatbot is planned even though no email address was supplied.
+  assert {
+    condition     = length(aws_chatbot_slack_channel_configuration.alerts) == 1
+    error_message = "Chatbot must be planned when both Slack IDs are supplied"
+  }
+
+  assert {
+    condition     = length(aws_sns_topic_subscription.email) == 0
+    error_message = "no email subscription should be planned without alert_email"
+  }
+}
+
+# The precondition lives on aws_sns_topic.alerts (an unconditional resource)
+# precisely so it is evaluated even when the email subscription's count is 0.
+# Placing it on the count-gated subscription instead would make it inert in
+# exactly this case, letting a no-channel configuration ship silently.
+run "no_channel_configured_fails_the_plan" {
+  command = plan
+
+  variables {
+    archive_bucket_id  = "example-cloud-hub-archive"
+    alert_email        = ""
+    slack_workspace_id = ""
+    slack_channel_id   = ""
+  }
+
+  expect_failures = [aws_sns_topic.alerts]
 }
 ```
 
@@ -2736,6 +2790,18 @@ terraform {
 resource "aws_sns_topic" "alerts" {
   name = "cloud-hub-backup-alerts"
   tags = var.tags
+
+  # An alert topic with no subscriber is worse than no topic: it looks
+  # configured while every alarm goes nowhere. This precondition must live on
+  # an unconditional resource -- on the count-gated email subscription it is
+  # never evaluated in the one case that matters (count = 0 skips the
+  # resource, and its lifecycle block, entirely).
+  lifecycle {
+    precondition {
+      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
+      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
+    }
+  }
 }
 
 resource "aws_sns_topic_subscription" "email" {
@@ -2744,15 +2810,6 @@ resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = var.alert_email
-
-  # An alert topic nobody is subscribed to is worse than no topic, because it
-  # looks configured. Fail the plan rather than ship a silent alarm path.
-  lifecycle {
-    precondition {
-      condition     = var.alert_email != "" || (var.slack_workspace_id != "" && var.slack_channel_id != "")
-      error_message = "Configure at least one alert channel: alert_email, or both slack_workspace_id and slack_channel_id."
-    }
-  }
 }
 
 # An empty archive is the highest-severity failure. S3 daily storage metrics
@@ -2842,7 +2899,7 @@ output "alert_topic_arn" {
 cd modules/observability && tofu init && tofu test
 ```
 
-Expected: `Success! 3 passed, 0 failed.`
+Expected: `Success! 5 passed, 0 failed.`
 
 - [ ] **Step 5: Commit**
 
