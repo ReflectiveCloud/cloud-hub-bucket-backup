@@ -44,6 +44,15 @@ jobs:
             fi
           done
 
+  # Four of the pre-commit hooks -- tofu_fmt, tofu_validate, tofu_tflint and
+  # tofu_trivy -- shell out to binaries that pre-commit does NOT fetch. The
+  # tofuutils/pre-commit-opentofu hooks are `language: script`: pre-commit
+  # clones the repo and runs the wrapper, and the wrapper then calls whatever
+  # `tofu`, `tflint` and `trivy` are already on PATH. ubuntu-latest ships none
+  # of the three, so without these installer steps this job fails on the first
+  # OpenTofu hook with "tofu: command not found" -- which is exactly what it
+  # did before, and which nobody noticed locally, where all three happen to be
+  # installed. Keep the versions here in step with the `test` job's tofu.
   scan:
     runs-on: ubuntu-latest
     steps:
@@ -54,6 +63,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      # The linters' own official actions, rather than a hand-rolled curl of a
+      # release tarball: both are maintained by the tool's own organisation,
+      # both pin an exact version, and both put the binary on PATH where the
+      # pre-commit wrappers look for it. A manual download would have to
+      # re-implement the checksum and PATH handling they already do.
+      - uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: v0.64.0
+
+      # tflint refuses to run a ruleset it has not downloaded, and .tflint.hcl
+      # declares the AWS ruleset. github_token is not optional in practice:
+      # plugin downloads come from the GitHub releases API, which rate-limits
+      # anonymous callers hard enough to make this step flaky without it.
+      - name: Install tflint plugins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+
+      - uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.74.0
 
       - name: Run pre-commit hooks
         uses: pre-commit/action@v3.0.1
@@ -84,6 +119,16 @@ jobs:
         env:
           TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+          # envs/prod/terraform.tfvars is gitignored, so without this CI falls
+          # back to the default in envs/prod/variables.tf. S3 bucket names are
+          # globally unique and docs/bootstrap.md warns the operator may be
+          # forced to change it -- in which case the administrator applies
+          # bucket A while CI plans bucket B against the same state, and the
+          # plan reads as a REPLACE of an Object Lock bucket holding ~51 TB.
+          # This is the third place the value is coupled (bootstrap's copy,
+          # envs/prod's copy, and here); set ARCHIVE_BUCKET_NAME as a
+          # repository variable so all three agree from one source.
+          TF_VAR_archive_bucket_name: ${{ vars.ARCHIVE_BUCKET_NAME }}
           # Slack is this project's primary alert channel and alert_email is
           # optional (see modules/observability's precondition on
           # aws_sns_topic.alerts). Without these two, a plan run where

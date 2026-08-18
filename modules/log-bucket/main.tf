@@ -10,6 +10,16 @@ terraform {
 
 # Object Lock is deliberately absent: S3 will not deliver server access logs
 # to a bucket with Object Lock enabled.
+#
+# trivy AVD-AWS-0090 ("S3 Data should be versioned") is declined here and only
+# here. Server access logs are written once under keys S3 generates to be
+# unique, so no object is ever overwritten and there is no prior version for
+# versioning to preserve. It would, however, defeat the expire-access-logs
+# lifecycle rule below: expiration on a versioned bucket adds a delete marker
+# instead of freeing storage, so the logs would be billed forever. The archive
+# bucket itself IS versioned -- Object Lock requires it -- so this suppression
+# does not weaken the data that matters.
+#trivy:ignore:AVD-AWS-0090
 resource "aws_s3_bucket" "logs" {
   bucket              = var.bucket_name
   object_lock_enabled = false

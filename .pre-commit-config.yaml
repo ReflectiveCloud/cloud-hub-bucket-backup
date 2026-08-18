@@ -1,4 +1,18 @@
-# Hook tools are fetched by pre-commit; none need local installation.
+# NOT every hook tool is fetched by pre-commit. This file used to claim so and
+# it was wrong, which is how CI's `scan` job shipped unable to run.
+#
+# The pre-commit-hooks and gitleaks repos below are self-contained: pre-commit
+# installs everything they need. The four tofuutils hooks are not -- they are
+# `language: script` wrappers that call whatever `tofu`, `tflint` and `trivy`
+# are already on PATH. Those three must be installed separately:
+#
+#   * locally: `brew install opentofu tflint trivy` (or equivalent), then
+#     `tflint --init` once, to fetch the AWS ruleset .tflint.hcl declares;
+#   * in CI: see the installer steps in the `scan` job of
+#     .github/workflows/ci.yml, which pin the same versions.
+#
+# Without them the hooks fail with "command not found", not with a lint error,
+# so the failure looks like a broken config rather than a missing tool.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
@@ -20,3 +34,11 @@ repos:
       - id: tofu_fmt
       - id: tofu_validate
       - id: tofu_tflint
+      # `trivy config` for IaC misconfiguration, required by spec section on
+      # scanning. Taken from this same managed hook repo rather than a
+      # separate one: aquasecurity/trivy publishes no .pre-commit-hooks.yaml,
+      # so the tofuutils wrapper (which runs `trivy conf <dir> --exit-code=1`)
+      # is the maintained way to get it. Four checks are suppressed inline in
+      # the modules with the reason next to the resource -- search the .tf
+      # files for "trivy:ignore".
+      - id: tofu_trivy

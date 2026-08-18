@@ -172,9 +172,17 @@ resource "aws_iam_role" "ci_apply" {
   depends_on = [aws_iam_openid_connect_provider.github]
 }
 
-# Non-IAM infrastructure actions: S3, Secrets Manager containers, SNS,
-# CloudWatch and Chatbot. None of these can grant broader account access than
-# they name, so a wildcard resource carries no escalation risk.
+# Non-IAM infrastructure actions: S3, Secrets Manager containers and SNS.
+# Each of these three keeps a wildcard resource on the Allow and is bounded by
+# a Deny + NotResource statement further down, because enumerating every API
+# the AWS provider issues for them is brittle and a missing action surfaces as
+# a mid-apply failure.
+#
+# CloudWatch and Chatbot are NOT in this statement. They are granted below
+# against their own resource ARNs instead -- see the two pairs of statements
+# after this one. Their action sets are small and stable enough to allowlist
+# positively, which fails closed on anything unlisted rather than relying on a
+# Deny to claw the wildcard back.
 data "aws_iam_policy_document" "ci_apply_permissions" {
   statement {
     effect = "Allow"
@@ -187,8 +195,103 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "secretsmanager:UntagResource",
       "secretsmanager:UpdateSecret",
       "sns:*",
-      "cloudwatch:*",
-      "chatbot:*",
+    ]
+    resources = ["*"]
+  }
+
+  # --- CloudWatch, bounded to this project's own alarms ----------------------
+  #
+  # cloudwatch:* on "*" was the last-but-one unbounded verb here. It is not an
+  # escalation path -- CloudWatch cannot grant access to anything -- but it is
+  # a denial-of-DETECTION path, which for this project is not cosmetic: the
+  # single alarm this plan ships (cloud-hub-backup-archive-empty) is the only
+  # thing that proves the archive is not empty. With cloudwatch:* on "*", a
+  # compromised CI run could DeleteAlarms or DisableAlarmActions on that alarm
+  # -- or on any other team's alarm in the account -- and nothing would ever
+  # page.
+  #
+  # Scoped positively rather than with a Deny + NotResource: every CloudWatch
+  # action that can mutate an alarm takes the alarm ARN (verified against the
+  # AWS service reference for cloudwatch: DeleteAlarms, PutMetricAlarm,
+  # SetAlarmState, EnableAlarmActions, DisableAlarmActions, TagResource,
+  # UntagResource, ListTagsForResource, DescribeAlarmHistory all authorise
+  # against the alarm resource type), so naming the resource is sufficient and
+  # anything unlisted is simply not granted.
+  #
+  # The name is a cloud-hub-backup-* prefix, matching the convention the IAM
+  # resource scope already uses, so a later plan adding a second alarm needs no
+  # bootstrap change.
+  statement {
+    sid       = "CloudWatchProjectAlarms"
+    effect    = "Allow"
+    actions   = ["cloudwatch:*"]
+    resources = ["arn:aws:cloudwatch:${var.aws_region}:${var.account_id}:alarm:cloud-hub-backup-*"]
+  }
+
+  # THIS ACTION RESISTS SCOPING, AND IT IS THE ONLY CLOUDWATCH ONE THAT DOES.
+  #
+  # cloudwatch:DescribeAlarms accepts the alarm resource type, but the provider
+  # issues it as a LIST call while reading aws_cloudwatch_metric_alarm, and a
+  # list call that is authorised against a specific ARN fails when the request
+  # is not filtered to exactly that ARN. Granting it only on the alarm ARN
+  # above would risk an AccessDenied on refresh -- the failure class this repo
+  # has already hit twice with Denies that passed every structural test.
+  #
+  # It is a read, and it returns alarm configuration and state, not data. That
+  # is the whole of what stays account-wide for CloudWatch.
+  statement {
+    sid       = "CloudWatchResourcelessReads"
+    effect    = "Allow"
+    actions   = ["cloudwatch:DescribeAlarms"]
+    resources = ["*"]
+  }
+
+  # --- Chatbot, bounded to this project's own channel configuration ----------
+  #
+  # Chatbot ARNs carry no region -- arn:aws:chatbot::<account>:... with the
+  # region field empty -- because the service is global. Getting that wrong
+  # produces an ARN that matches nothing, so the Deny/Allow silently stops
+  # applying; the format is taken from the AWS service reference, not guessed.
+  #
+  # Update, Delete, Tag, Untag, Associate, Disassociate and ListAssociations
+  # all authorise against the ChatbotConfiguration resource type, so this
+  # covers everything CI does to a configuration once it exists.
+  statement {
+    sid     = "ChatbotProjectConfiguration"
+    effect  = "Allow"
+    actions = ["chatbot:*"]
+    resources = [
+      "arn:aws:chatbot::${var.account_id}:chat-configuration/slack-channel/cloud-hub-backup-*",
+    ]
+  }
+
+  # THESE THREE CHATBOT ACTIONS RESIST SCOPING. They take no resource ARN at
+  # all in the AWS service reference, so there is nothing to name:
+  #
+  #   * chatbot:CreateSlackChannelConfiguration -- a WRITE, and the one that
+  #     cannot be bounded. Creation names the configuration in the request
+  #     body, not as a resource, so IAM authorises it against "*".
+  #   * chatbot:DescribeSlackChannelConfigurations -- the provider's read; a
+  #     list call, same shape as cloudwatch:DescribeAlarms above.
+  #   * chatbot:ListTagsForResource -- reads tags. Unlike CloudWatch's
+  #     same-named action, Chatbot's takes no resource type.
+  #
+  # The unscopable Create is not as bad as it reads, and the reason is
+  # structural rather than hopeful: a channel configuration must be given an
+  # IAM role, and iam:PassRole above is gated to cloud-hub-backup-* roles that
+  # only bootstrap can author. CI can therefore create a configuration with a
+  # name outside this project, but it cannot hand it any permissions bootstrap
+  # did not already choose. Residual, accepted and worth knowing: such a
+  # configuration could subscribe to an SNS topic and mirror its notifications
+  # into a Slack channel -- bounded in turn by DenySNSOutsideProjectTopic,
+  # which limits sns:* to this project's alert topic.
+  statement {
+    sid    = "ChatbotResourcelessActions"
+    effect = "Allow"
+    actions = [
+      "chatbot:CreateSlackChannelConfiguration",
+      "chatbot:DescribeSlackChannelConfigurations",
+      "chatbot:ListTagsForResource",
     ]
     resources = ["*"]
   }
@@ -334,27 +437,71 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # needs s3:PutBucketPolicy account-wide to manage the archive's policy at
   # all, so neither of those can be denied globally.
   #
+  # THE ARCHIVE BUCKET IS ADMIN-CREATED BY DESIGN. CI CAN NEVER CREATE IT.
+  #
+  # That is a direct consequence of this statement, and it is intended. Read
+  # this before concluding the Deny is broken.
+  #
+  # modules/archive-bucket sets object_lock_enabled = true on
+  # aws_s3_bucket.archive. That makes the provider send the
+  # x-amz-bucket-object-lock-enabled header on CreateBucket, and S3 authorises
+  # that ONE call against s3:CreateBucket plus BOTH s3:PutBucketVersioning and
+  # s3:PutBucketObjectLockConfiguration. s3:PutBucketObjectLockConfiguration is
+  # denied here, so a CreateBucket issued by ci_apply fails with AccessDenied
+  # however much else is granted. An earlier fix removed only the versioning
+  # action from this Deny and left a comment claiming CI could then create the
+  # bucket; it could not, because this action was still here. The fix was
+  # half-applied, and the comment was the wrong half to keep.
+  #
+  # What CI CAN do, which is why this is a design and not a defect: manage the
+  # bucket once it exists. Every later plan and apply only READS it --
+  # HeadBucket, GetBucketVersioning, GetObjectLockConfiguration,
+  # GetBucketPolicy, GetBucketLogging -- and this Deny touches no read. Drift
+  # on the sub-resources CI does own (versioning, policy, encryption, logging,
+  # public access block) still converges normally.
+  #
+  # So docs/bootstrap.md step 5 has an ADMINISTRATOR run the first apply of
+  # envs/prod, and that is not only a Chatbot precaution. Three later changes
+  # also mean a fresh CreateBucket and therefore also need an admin apply:
+  #
+  #   * renaming archive_bucket_name -- S3 bucket names are globally unique, so
+  #     docs/bootstrap.md warns this may be forced on the operator;
+  #   * rebuilding the bucket after a destroy;
+  #   * standing up a second environment from the same modules.
+  #
+  # Push any of those through CI and the apply dies partway with AccessDenied
+  # on CreateBucket, after the log bucket has already been created, leaving a
+  # half-built environment. The remedy is an administrator-run apply followed
+  # by handing the state back to CI -- NOT deleting an action from this list.
+  #
+  # Why the action stays rather than being dropped to unblock CI: it is the
+  # only thing that actually prevents a bucket DEFAULT RETENTION, which spec
+  # 4.2 forbids because it would require a Content-MD5 or checksum header on
+  # every upload and would lock failed partial snapshots for 180 days as
+  # unremovable garbage. modules/archive-bucket declares
+  # aws_s3_bucket_object_lock_configuration.archive with count = 0, and that
+  # DOCUMENTS the intent while enforcing nothing -- changing the count to 1 is
+  # a one-character edit. This Deny is the enforcement, and
+  # bootstrap/tests/oidc.tftest.hcl asserts the action is present so that
+  # deleting it fails the suite rather than passing quietly.
+  #
   # s3:PutBucketVersioning IS DELIBERATELY ABSENT -- DO NOT "TIGHTEN" IT BACK IN.
   #
-  # It looks like it belongs here and it does not. Two reasons, and the first
-  # one is a build break, not a preference:
+  # It is not what makes the bucket admin-created; the Object Lock action above
+  # already does that on its own. Two reasons it stays out:
   #
-  #   1. It makes the archive module unappliable. A later task in this plan
-  #      declares aws_s3_bucket_versioning.archive, and Object Lock requires
-  #      versioning -- aws_s3_bucket.archive sets object_lock_enabled = true at
-  #      CreateBucket, which S3 only accepts on a versioned bucket. Denying the
-  #      action means ci_apply cannot create the archive bucket at all. The
-  #      failure is a mid-apply AccessDenied on a module that passes its own
-  #      tests, so it will not be obvious where it came from.
-  #   2. It protected nothing. S3 itself refuses to suspend versioning on a
-  #      bucket with Object Lock enabled. The guarantee this Deny appeared to
-  #      add was already enforced one layer down, by the service.
+  #   1. It protects nothing. S3 itself refuses to suspend versioning on a
+  #      bucket with Object Lock enabled, so the guarantee it appeared to add
+  #      was already enforced one layer down, by the service.
+  #   2. It would break a converge CI is otherwise entitled to do.
+  #      aws_s3_bucket_versioning.archive is a resource CI manages on the
+  #      existing bucket, so denying the action turns any drift correction into
+  #      a mid-apply AccessDenied on a module that passes its own tests.
   #
-  # So it cost the build and bought nothing. The other three stay: the plan
-  # deliberately creates neither an object-lock configuration nor a lifecycle
-  # rule on the archive bucket (both are declared with count = 0 precisely so
-  # their absence is testable), and BypassGovernanceRetention is never
-  # legitimate from CI.
+  # The other three stay. No lifecycle rule belongs on the archive either (also
+  # count = 0, spec 2.3: in an Object Lock bucket an Expiration action hides
+  # objects while still billing for them), and s3:BypassGovernanceRetention is
+  # never legitimate from CI.
   statement {
     sid    = "DenyArchiveImmutabilityWeakening"
     effect = "Deny"

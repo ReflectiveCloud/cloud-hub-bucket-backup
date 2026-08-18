@@ -27,8 +27,9 @@ aws s3api put-bucket-versioning \
 Creates the GitHub OIDC provider, the two CI roles, and — with
 `enable_chatbot=true` — the AWS Chatbot service role.
 
-> **`archive_bucket_name` must be identical here and in
-> `envs/prod/terraform.tfvars`.** CI's entire S3 permission scoping is derived
+> **`archive_bucket_name` must be identical in three places: here, in
+> `envs/prod/terraform.tfvars` (step 5), and in the `ARCHIVE_BUCKET_NAME`
+> repository variable (step 3).** CI's entire S3 permission scoping is derived
 > from **bootstrap's** copy: the apply role's allowlist and its
 > archive-immutability Deny are both built from this value. The two roots
 > declare the variable separately with matching defaults, and nothing checks
@@ -36,7 +37,9 @@ Creates the GitHub OIDC provider, the two CI roles, and — with
 > in one is visibly incomplete. S3 bucket names are globally unique, so if
 > `reflective-cloud-hub-archive` is taken you *will* have to change it — and a
 > mismatch scopes CI to a bucket that does not exist while leaving the real one
-> both unprotected and unwritable by CI.
+> both unprotected and unwritable by CI. The `ARCHIVE_BUCKET_NAME` variable is
+> the copy that is easiest to forget, because `terraform.tfvars` is gitignored
+> and CI never reads it.
 
 ```bash
 cd bootstrap
@@ -49,6 +52,52 @@ tofu apply \
 ```
 
 Record the two CI role ARNs from the output.
+
+> **`bootstrap/` has no `backend.tf`, so its state is a local file on whichever
+> machine you just ran this on.** That file — `bootstrap/terraform.tfstate` —
+> is unversioned, unlocked, and gitignored, and it is the only record of the
+> GitHub OIDC provider and every IAM role bootstrap owns (three today; five
+> once the operational roles in `main.tf`'s TODO block arrive). `envs/prod`
+> uses the shared S3 backend; this root deliberately does not, because it is
+> what creates the credentials that reach that backend.
+>
+> **Back the file up, or know the recovery path.** Lose it and re-running
+> `tofu apply` here does not re-converge — it fails with `EntityAlreadyExists`
+> on the first resource, because the objects exist in AWS and nothing in state
+> says so. Two ways back:
+>
+> 1. **Import** (preferred; changes nothing in AWS):
+>
+> ```bash
+> cd bootstrap
+> tofu import aws_iam_openid_connect_provider.github \
+>   arn:aws:iam::<your-12-digit-account-id>:oidc-provider/token.actions.githubusercontent.com
+> tofu import aws_iam_role.ci_plan  cloud-hub-backup-ci-plan
+> tofu import aws_iam_role.ci_apply cloud-hub-backup-ci-apply
+> tofu import 'aws_iam_role.chatbot[0]' cloud-hub-backup-chatbot
+> tofu import aws_iam_role_policy.ci_plan_state          cloud-hub-backup-ci-plan:state-lock
+> tofu import aws_iam_role_policy.ci_plan_deny_dataplane cloud-hub-backup-ci-plan:deny-dataplane-reads
+> tofu import aws_iam_role_policy.ci_apply_permissions   cloud-hub-backup-ci-apply:infrastructure
+> tofu import aws_iam_role_policy_attachment.ci_plan_readonly \
+>   cloud-hub-backup-ci-plan/arn:aws:iam::aws:policy/ReadOnlyAccess
+> tofu import 'aws_iam_role_policy_attachment.chatbot_readonly[0]' \
+>   cloud-hub-backup-chatbot/arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+> ```
+>
+> Pass the same `-var` flags as the apply above, and drop the two
+> `chatbot` lines if you applied with `enable_chatbot=false`. Then `tofu plan`
+> should report no changes.
+>
+> 2. **Delete and re-create.** Deleting the OIDC provider first is what
+> matters — it is the one resource that cannot be replaced while a duplicate
+> exists, and `aws iam delete-open-id-connect-provider --open-id-connect-
+> provider-arn <arn>` removes it. Every in-flight CI run loses its ability to
+> assume a role until the re-apply finishes.
+>
+> Moving this root onto the S3 backend would remove the problem, but it is a
+> design decision (it makes bootstrap depend on the bucket whose access it
+> grants), not a fix — raise it with the repository owner rather than adding a
+> `backend.tf` here.
 
 `enable_chatbot=true` creates `cloud-hub-backup-chatbot`, the role AWS Chatbot
 assumes to render alarm context in Slack. It belongs here rather than in
@@ -64,11 +113,56 @@ Confirm the role name matches what `envs/prod` constructs — the
 
 ## 3. Configure GitHub
 
-- Add repository **variables** `AWS_PLAN_ROLE_ARN` and `AWS_APPLY_ROLE_ARN`
-  with the ARNs from step 2. These are not secrets.
-- Create a repository **environment** named `prod` with required reviewers.
-  The apply role's trust policy only accepts tokens issued to this
-  environment, so the reviewer gate is what protects `apply`.
+### Repository variables
+
+Both workflows read every input from repository **variables** (Settings →
+Secrets and variables → Actions → Variables). None of these is a secret.
+
+Set all of them in one sitting. A missing variable does not fail closed: it
+expands to the empty string, so the run either dies on a validation rule or —
+worse, for `ARCHIVE_BUCKET_NAME` — silently falls back to a default and plans
+against the wrong bucket. Missing any of these makes the first CI run red.
+
+| Variable | Value | Used by |
+| --- | --- | --- |
+| `AWS_PLAN_ROLE_ARN` | `ci_plan_role_arn` from step 2 | `ci.yml` (plan) |
+| `AWS_APPLY_ROLE_ARN` | `ci_apply_role_arn` from step 2 | `apply.yml` |
+| `AWS_ACCOUNT_ID` | the 12-digit backup account ID | both |
+| `ARCHIVE_BUCKET_NAME` | the **same** value passed to bootstrap in step 2 | both |
+| `SLACK_WORKSPACE_ID` | from step 4 | both |
+| `SLACK_CHANNEL_ID` | from step 4 | both |
+| `ALERT_EMAIL` | optional; leave unset when Slack is the only channel | both |
+
+`ARCHIVE_BUCKET_NAME` is the third place this one value is written down —
+bootstrap's `-var` in step 2, `envs/prod/terraform.tfvars` in step 5, and this
+variable — and nothing checks that the three agree. `terraform.tfvars` is
+gitignored, so CI never sees step 5's copy; if this variable is unset, CI uses
+the default in `envs/prod/variables.tf` instead. An operator who had to pick a
+different globally-unique name and set it only in `terraform.tfvars` therefore
+gets an administrator applying bucket A while CI plans bucket B **against the
+same state** — a plan that reads as a *replace* of an Object Lock bucket. Set
+this variable from the same value every time.
+
+Leave `ALERT_EMAIL` unset rather than blank-but-present if you are not using
+email; the observability module's precondition treats an empty string as "no
+email channel" and requires Slack to be fully configured instead.
+
+### The `prod` environment
+
+Create a repository **environment** named `prod` and configure both of these:
+
+- **Required reviewers.** The apply role's trust policy only accepts tokens
+  issued to this environment, so this reviewer gate is what protects `apply`.
+- **Deployment branches and tags → Selected branches → `main`.** This is not
+  optional hardening. The design gates apply on `main` *plus* environment
+  approval, but `.github/workflows/apply.yml` is a bare `workflow_dispatch`
+  with no ref restriction — nothing in the repository stops someone
+  dispatching it against an arbitrary branch. The environment's branch rule is
+  where that half of the gate actually lives: GitHub refuses to run a job in
+  the environment when the run's ref is not on the list, so the OIDC token is
+  never issued. Configure it here and the trigger needs no change; skip it and
+  a single approval is all that separates any pushed branch from a production
+  apply.
 
 ## 4. Authorize AWS Chatbot for Slack, if using Slack
 
@@ -101,7 +195,51 @@ Skip this entirely to rely on the email subscription alone.
 ## 5. Apply the archive foundation
 
 Set `archive_bucket_name` in `terraform.tfvars` to the same value passed to
-bootstrap in step 2 (see the note there).
+bootstrap in step 2 and set as `ARCHIVE_BUCKET_NAME` in step 3 (see the notes
+there).
+
+> ### This apply is irreversible. Read this before running it.
+>
+> Step 4's warning is about a *recoverable* Chatbot problem. This one is not
+> recoverable by anyone, including AWS Support and the account root user.
+>
+> - **Object Lock is switched on permanently.** `aws_s3_bucket.archive` sets
+>   `object_lock_enabled = true`. S3 offers no API to turn it off again. The
+>   bucket is in this mode for the rest of its life.
+> - **Versioning is switched on permanently.** Object Lock requires it, so S3
+>   refuses to suspend it afterwards.
+> - **What that costs later:** once the pipeline starts applying
+>   **COMPLIANCE**-mode retention to objects, those object versions cannot be
+>   deleted or shortened by any principal until their retain-until date — 180
+>   days per the design, capped at 200 by the bucket policy. The bucket cannot
+>   be emptied or deleted while they exist. A mistake in the retention value
+>   is not a rollback, it is a wait.
+> - **What is still cheap:** at the end of *this* apply the bucket is empty,
+>   so tearing it down now costs nothing. That stops being true the first time
+>   the pipeline writes and locks an object.
+>
+> Read `tofu plan` before `tofu apply`, and check `archive_bucket_name` in the
+> plan output is the name you intend. It is the one value here you cannot fix
+> by editing and re-applying.
+
+> **Run this first apply as an administrator, not through CI — and this is not
+> only the Chatbot precaution from step 4.** The archive bucket is
+> **admin-created by design**: `ci_apply`'s `DenyArchiveImmutabilityWeakening`
+> statement denies `s3:PutBucketObjectLockConfiguration` on the archive bucket
+> ARN, and creating a bucket with Object Lock enabled authorises against that
+> action as well as `s3:CreateBucket`. CI therefore **cannot create this
+> bucket, ever**, and that is deliberate — the same Deny is the only thing
+> preventing a bucket default retention, which the design forbids.
+>
+> CI can *manage* the bucket perfectly well once it exists: every later plan
+> and apply only reads it, and reads are untouched by the Deny.
+>
+> Anything that needs a fresh `CreateBucket` needs an administrator again:
+> renaming `archive_bucket_name`, rebuilding after a destroy, or standing up a
+> second environment. Run one of those through `apply.yml` and the job fails
+> partway with `AccessDenied` on `CreateBucket`, after the log bucket has
+> already been created. The fix is to apply that change as an administrator —
+> **not** to remove the action from the Deny in `bootstrap/main.tf`.
 
 ```bash
 cd envs/prod

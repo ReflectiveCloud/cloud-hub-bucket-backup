@@ -18,6 +18,17 @@ locals {
   chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != "" && var.chatbot_role_arn != ""
 }
 
+# trivy AVD-AWS-0095 ("Unencrypted SNS topic") wants kms_master_key_id set.
+# Declined, and the reason is not only that alarm notifications carry no
+# secrets -- an alarm name, a state transition and a threshold. SSE on SNS
+# needs a customer-managed key, because the AWS-managed alias/aws/sns key has
+# no policy hook for other services, and both publishers here are services:
+# CloudWatch alarms and, downstream, Chatbot. Getting that key policy wrong
+# makes SNS reject the publish silently, which for an ALERT topic means the
+# failure mode is "no alert ever arrives" -- the exact silent state the
+# precondition below exists to prevent. Adding the key is a design change for
+# the owner to weigh, not a lint fix.
+#trivy:ignore:AVD-AWS-0095
 resource "aws_sns_topic" "alerts" {
   name = "cloud-hub-backup-alerts"
   tags = var.tags

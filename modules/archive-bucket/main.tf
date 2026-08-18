@@ -66,6 +66,12 @@ resource "aws_s3_bucket_ownership_controls" "archive" {
 # SSE-S3 rather than KMS: Object Lock does not protect against losing a KMS
 # key, and a CMK would add per-request cost across ~51 TB in exchange for
 # control this archive does not need.
+#
+# trivy AVD-AWS-0132 ("S3 encryption should use Customer Managed Keys") is the
+# generic form of the advice this comment deliberately declines. Suppressed
+# rather than silenced globally, so the exception is visible at the resource
+# it applies to and a NEW unencrypted bucket elsewhere would still fail.
+#trivy:ignore:AVD-AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "archive" {
   bucket = aws_s3_bucket.archive.id
   rule {

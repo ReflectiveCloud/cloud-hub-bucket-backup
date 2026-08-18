@@ -104,3 +104,55 @@ run "insecure_transport_denied" {
     error_message = "non-TLS access must be denied"
   }
 }
+
+# Until this run existed, no assertion in this file looked at a Resource at
+# all. Every check above selects a statement by Sid and then inspects its
+# actions or conditions, so the policy could have named the wrong bucket
+# entirely -- or dropped the "/*" object suffix, which turns an object-level
+# deny into a bucket-level one that matches no object request -- and the whole
+# suite would still have passed. On a policy whose job is to keep ~51 TB from
+# being deleted or over-retained, that is the assertion most worth having.
+#
+# Literal ARNs built from the `bucket_name` variable at the top of this file,
+# not interpolated from it: interpolating would make the expectation track any
+# change to local.bucket_arn's construction, which is exactly the mistake being
+# guarded against.
+run "every_statement_is_scoped_to_this_bucket" {
+  command = plan
+
+  # Object-level: retention is set per object, so a bucket-ARN-only resource
+  # here would match nothing and the retention cap would be inert.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Resource if s.Sid == "DenyExcessiveRetention"
+    ][0] == "arn:aws:s3:::example-cloud-hub-archive/*"
+    error_message = "the retention cap must be scoped to the objects of this bucket, with the /* suffix"
+  }
+
+  # Object-level for the same reason: s3:DeleteObject and
+  # s3:DeleteObjectVersion are authorised against the object ARN.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Resource if s.Sid == "DenyDeleteExceptCleanupRole"
+    ][0] == "arn:aws:s3:::example-cloud-hub-archive/*"
+    error_message = "the delete deny must be scoped to the objects of this bucket, with the /* suffix"
+  }
+
+  # Both ARNs here, and this is the one statement where that matters: it denies
+  # s3:* over plaintext, which includes bucket-level calls such as
+  # GetBucketPolicy as well as object-level ones. Dropping the bare bucket ARN
+  # would leave bucket-level requests reachable over HTTP. toset() because a
+  # two-element Resource renders as a JSON list whose order is not guaranteed.
+  assert {
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Resource if s.Sid == "DenyInsecureTransport"
+      ][0]) == toset([
+      "arn:aws:s3:::example-cloud-hub-archive",
+      "arn:aws:s3:::example-cloud-hub-archive/*",
+    ])
+    error_message = "the insecure-transport deny must cover both the bucket and its objects"
+  }
+}

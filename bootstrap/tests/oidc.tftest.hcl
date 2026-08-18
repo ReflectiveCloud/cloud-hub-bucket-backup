@@ -474,22 +474,21 @@ run "ci_apply_is_bounded_to_this_project" {
   }
 }
 
-run "archive_immutability_deny_does_not_block_bucket_creation" {
+run "archive_immutability_deny_keeps_object_lock_and_omits_versioning" {
   command = plan
 
-  # This Deny protects the archive's immutability, but it sits directly on the
-  # path that CREATES the archive. A later task declares
-  # aws_s3_bucket_versioning.archive, and object_lock_enabled = true at
-  # CreateBucket requires a versioned bucket, so denying
-  # s3:PutBucketVersioning here stops ci_apply from building the archive
-  # bucket at all -- a mid-apply AccessDenied on a module whose own tests
-  # pass, which is a miserable thing to diagnose. S3 already refuses to
-  # suspend versioning on an Object Lock bucket, so the Deny bought nothing
-  # for that cost.
+  # This Deny is what stops a bucket default retention on the archive (spec
+  # 4.2 forbids one; modules/archive-bucket's count = 0 documents that and
+  # enforces nothing). It also means ci_apply can never CREATE the archive
+  # bucket, because object_lock_enabled = true makes CreateBucket authorise
+  # against s3:PutBucketObjectLockConfiguration as well -- that is the
+  # deliberate design recorded above the statement in bootstrap/main.tf and in
+  # docs/bootstrap.md, not a defect to patch out.
   #
   # Set equality rather than a subset check, so this fails in both
-  # directions: re-adding s3:PutBucketVersioning breaks the build and fails
-  # here, and dropping one of the three real protections also fails here.
+  # directions: re-adding s3:PutBucketVersioning breaks CI's ability to
+  # correct versioning drift and fails here, and dropping one of the three
+  # real protections also fails here.
   assert {
     condition = toset(flatten([[
       for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
@@ -510,6 +509,80 @@ run "archive_immutability_deny_does_not_block_bucket_creation" {
       for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
       s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
     ][0]]), "s3:PutBucketVersioning")
-    error_message = "s3:PutBucketVersioning must stay out of this deny: Object Lock requires versioning, so denying it makes the archive bucket uncreatable, and S3 already refuses to suspend versioning on an Object Lock bucket"
+    error_message = "s3:PutBucketVersioning must stay out of this deny: S3 already refuses to suspend versioning on an Object Lock bucket, and denying it would block CI from correcting versioning drift on the existing archive"
+  }
+
+  # Also subsumed by the set equality, and also kept for the diagnostic -- in
+  # the opposite direction, because this is the action someone is tempted to
+  # DELETE rather than add.
+  #
+  # It is the reason ci_apply cannot create the archive bucket
+  # (object_lock_enabled = true makes CreateBucket authorise against
+  # s3:PutBucketObjectLockConfiguration too), so the obvious way to "fix" a
+  # mid-apply AccessDenied on CreateBucket is to remove it here. Removing it
+  # also removes the only enforcement against a bucket default retention,
+  # which spec 4.2 forbids -- modules/archive-bucket's count = 0 documents the
+  # intent but stops nobody. The archive bucket is admin-created by design;
+  # see the comment above this statement in bootstrap/main.tf and step 5 of
+  # docs/bootstrap.md.
+  assert {
+    condition = contains(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
+    ][0]]), "s3:PutBucketObjectLockConfiguration")
+    error_message = "s3:PutBucketObjectLockConfiguration must stay in this deny: it is the only thing preventing a bucket default retention on the archive, and the CreateBucket AccessDenied it causes is the intended admin-created-bucket design, not a bug to remove it for"
+  }
+}
+
+# --- fix D: the last two unbounded verbs --------------------------------------
+run "cloudwatch_and_chatbot_are_bounded_to_this_project" {
+  command = plan
+
+  # cloudwatch:* and chatbot:* were the last two actions granted on "*". The
+  # CloudWatch one is a denial-of-detection path: the archive-empty alarm is
+  # the only signal that the backup exists at all, and DeleteAlarms or
+  # DisableAlarmActions on "*" reaches it -- and every other team's alarms in
+  # the account.
+  #
+  # Both are now positive Allows against their own resource ARNs rather than
+  # wildcard Allows clawed back by a Deny, so anything unlisted fails closed.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "CloudWatchProjectAlarms"
+    ][0] == "arn:aws:cloudwatch:us-west-2:123456789012:alarm:cloud-hub-backup-*"
+    error_message = "CloudWatch access must be scoped to this project's own alarm ARNs"
+  }
+
+  # Chatbot ARNs have an EMPTY region field -- arn:aws:chatbot::<account>:... --
+  # because the service is global. A region inserted here produces an ARN that
+  # matches no real resource, so the grant silently stops applying and every
+  # Chatbot apply fails with AccessDenied.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "ChatbotProjectConfiguration"
+    ][0] == "arn:aws:chatbot::123456789012:chat-configuration/slack-channel/cloud-hub-backup-*"
+    error_message = "Chatbot access must be scoped to this project's own chat-configuration ARN, and Chatbot ARNs carry no region"
+  }
+
+  # The load-bearing assertion. Everything still granted on resources = ["*"]
+  # for these two services must be exactly the four actions that genuinely
+  # take no scopable resource ARN. Re-adding cloudwatch:* or chatbot:* to the
+  # wildcard statement fails here, and so does quietly widening this list.
+  assert {
+    condition = toset([
+      for a in flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([try(s.Action, [])])
+        if s.Effect == "Allow" && flatten([try(s.Resource, [])]) == ["*"]
+      ]) : a if startswith(a, "cloudwatch:") || startswith(a, "chatbot:")
+      ]) == toset([
+      "cloudwatch:DescribeAlarms",
+      "chatbot:CreateSlackChannelConfiguration",
+      "chatbot:DescribeSlackChannelConfigurations",
+      "chatbot:ListTagsForResource",
+    ])
+    error_message = "only the four CloudWatch/Chatbot actions that take no resource ARN may be granted on \"*\"; everything else belongs on the project alarm or chat-configuration ARN"
   }
 }
