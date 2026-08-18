@@ -13,8 +13,9 @@ archive_bucket_name = "reflective-cloud-hub-archive"
 # identifiers, not credentials, so they are safe here — but the workspace must
 # be authorized once in the AWS console first (see docs/bootstrap.md step 4),
 # and bootstrap must have been applied with enable_chatbot=true so the Chatbot
-# service role exists. Without that role these IDs count as no channel at all
-# and the plan fails the alert-channel precondition.
+# service role exists. Without that role the plan still succeeds — the role ARN
+# is built from account_id, so it is never empty — and the APPLY fails on
+# iam:PassRole/AccessDenied.
 slack_workspace_id = "T00000000"
 slack_channel_id   = "C00000000"
 

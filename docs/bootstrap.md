@@ -55,8 +55,8 @@ assumes to render alarm context in Slack. It belongs here rather than in
 `envs/prod` because the apply role holds **no IAM write action at all** —
 bootstrap owns all IAM, so CI can never create a role. Pass
 `enable_chatbot=false` (the default) only if you are running email alerts
-alone; with Slack configured in `envs/prod` and the role absent, step 5 fails
-on `iam:PassRole`/`AccessDenied`.
+alone; with Slack configured in `envs/prod` and the role absent, step 5 plans
+clean and its **apply** fails on `iam:PassRole`/`AccessDenied`.
 
 Confirm the role name matches what `envs/prod` constructs — the
 `chatbot_role_arn` output should read
@@ -77,9 +77,24 @@ expressed in OpenTofu. In the AWS console, open **Amazon Q Developer in chat
 applications**, add your Slack workspace, then note the workspace ID and the
 target channel ID. Put both in `terraform.tfvars`. Neither is a credential.
 
-This step needs `enable_chatbot=true` in step 2. Slack IDs without that role
-are treated as *no channel configured*, and the plan fails the alert-channel
-precondition rather than applying a Chatbot binding that could never work.
+This step needs `enable_chatbot=true` in step 2. `envs/prod` builds the role ARN
+from `account_id`, which is always set, so a missing role is **not** caught at
+plan time — step 5 plans clean and the *apply* fails on
+`iam:PassRole`/`AccessDenied`. (The observability module's own guard treats an
+empty `chatbot_role_arn` as no channel, but no `envs/prod` configuration reaches
+it; it protects other callers of the module.)
+
+> **Run the first apply as an administrator, not through CI.** Creating a
+> channel configuration makes AWS auto-create the `AWSServiceRoleForAWSChatbot`
+> service-linked role, which needs `iam:CreateServiceLinkedRole` —
+> deliberately absent from `ci_apply`, which holds no IAM write action. Do not
+> add it. If that permission is missing when the configuration is created, the
+> failure is not a clean `AccessDenied`: the channel configuration can be
+> created inside AWS while remaining invisible to the console, the CLI and
+> OpenTofu state, and every later apply then fails with `ConflictException` —
+> including after the permissions are fixed
+> (terraform-provider-aws issue #41183). That is a stuck state needing manual
+> cleanup by AWS Support, not a transient error. Do not retry into it.
 
 Skip this entirely to rely on the email subscription alone.
 

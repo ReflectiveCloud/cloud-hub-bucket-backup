@@ -498,21 +498,30 @@ data "aws_iam_policy_document" "chatbot_assume" {
     # NO aws:SourceAccount / aws:SourceArn CONDITION HERE, DELIBERATELY.
     #
     # A Task 7 review flagged the missing confused-deputy condition as a minor
-    # to revisit here, and it was revisited: AWS does not document that the
-    # Chatbot service populates aws:SourceAccount on this AssumeRole call, and
-    # the Chatbot IAM guide states the service defines no service-specific
-    # condition keys. StringEquals on a context key the caller never sets
-    # evaluates FALSE, which would deny Chatbot the role and stop every alert
-    # from reaching Slack -- and it would do so silently, at runtime, long
-    # after a plan and an apply that both looked clean. That is the exact
-    # failure class this project has already hit twice with Deny statements
-    # that passed every structural test.
+    # to revisit here, and it was revisited. The question is not whether
+    # aws:SourceAccount is *supported* -- it is a global condition key, so it
+    # is valid in any trust policy. The question is whether the Chatbot service
+    # POPULATES it on this AssumeRole call, because StringEquals on a context
+    # key the caller never sets evaluates FALSE, which would deny Chatbot the
+    # role and stop every alert from reaching Slack. Silently, at runtime, long
+    # after a plan and an apply that both looked clean -- the exact failure
+    # class this project has already hit twice with Deny statements that passed
+    # every structural test.
+    #
+    # The evidence says it does not populate it. AWS ships a "Cross-service
+    # confused deputy prevention" topic in the security chapter of every
+    # service that sets these keys, naming the ones it sets; Chatbot's security
+    # chapter has no such topic, and no AWS-published Chatbot channel-role
+    # trust policy carries a Condition of any kind. Absence of documentation
+    # would be weak evidence on its own; absence of the specific page AWS
+    # publishes precisely for this is not.
     #
     # The residual risk is small: a Chatbot channel configuration can only
     # reference a role in its OWN account, and creating one already requires
     # iam:PassRole on that role, so there is no cross-account caller to
-    # confuse. Add the condition only once AWS documents that Chatbot supplies
-    # the key, and verify against a live configuration before trusting it.
+    # confuse. Add the condition if AWS publishes that confused-deputy topic
+    # for Chatbot, and even then verify against a live configuration that
+    # alerts still arrive -- a passing plan proves nothing here.
   }
 }
 
