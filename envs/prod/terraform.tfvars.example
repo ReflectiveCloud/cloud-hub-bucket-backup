@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars, which is gitignored, and fill in real values.
+# Never commit terraform.tfvars.
+
+account_id = "123456789012"
+
+# Slack is the primary alert channel for this project. Both IDs are
+# identifiers, not credentials, so they are safe here — but the workspace must
+# be authorized once in the AWS console first (see docs/bootstrap.md step 4).
+slack_workspace_id = "T00000000"
+slack_channel_id   = "C00000000"
+
+# Optional fallback. Leave empty for Slack only. If set, someone must click
+# the confirmation link AWS emails, or the subscription never activates.
+alert_email = ""
