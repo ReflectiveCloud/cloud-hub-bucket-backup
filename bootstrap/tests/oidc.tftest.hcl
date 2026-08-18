@@ -266,3 +266,119 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
     error_message = "no Allow statement in ci_apply may grant the bare wildcard action"
   }
 }
+
+run "ci_apply_is_bounded_to_this_project" {
+  command = plan
+
+  # The IAM escalation path is closed by ci_apply holding no IAM write action.
+  # These assertions cover the other direction: what ci_apply can reach with
+  # the wildcard service Allows it does hold. s3:* on "*" let it read and
+  # write every other project's tfstate in the shared state bucket, rewrite
+  # any bucket's policy, and switch off the account's public access block --
+  # a more direct compromise route than the IAM one, since poisoning another
+  # project's state makes that project's next apply build attacker-chosen
+  # resources under its own credentials.
+  #
+  # Same Sid-and-[0] technique as the block above: a dropped statement raises
+  # an index error rather than passing vacuously. flatten() normalises the
+  # provider's habit of collapsing a single-element list to a bare string.
+
+  # Set equality, not containment: an entry ADDED to the allowlist is exactly
+  # the regression this must catch, and a subset check would wave it through.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotResource if try(s.Sid, "") == "DenyS3OutsideProjectScope"
+      ][0]])) == toset([
+      "arn:aws:s3:::reflective-cloud-hub-archive",
+      "arn:aws:s3:::reflective-cloud-hub-archive/*",
+      "arn:aws:s3:::reflective-cloud-hub-archive-logs",
+      "arn:aws:s3:::reflective-cloud-hub-archive-logs/*",
+      "arn:aws:s3:::reflective-opentofu-state",
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*",
+    ])
+    error_message = "the S3 scope deny must allowlist exactly the archive bucket, its log bucket, and this project's own prefix of the shared state bucket -- no more"
+  }
+
+  # The deny is worthless if its action set stops covering everything the
+  # Allow grants. s3:* on both sides is what makes the NotResource list the
+  # single boundary.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyS3OutsideProjectScope"
+    ][0] == "s3:*"
+    error_message = "the S3 scope deny must cover s3:*, matching the breadth of the Allow it bounds"
+  }
+
+  # A wildcard in the BUCKET-NAME position of any allowlist entry silently
+  # reopens the whole thing: "arn:aws:s3:::*" or even
+  # "arn:aws:s3:::reflective-*" would let the deny fall through for buckets
+  # this project does not own. Wildcards after the first "/" are fine and
+  # expected -- those are object keys within an already-named bucket. A bare
+  # "*" entry is caught by the same check, since it has no "/" to split on.
+  assert {
+    condition = alltrue([
+      for r in flatten([[
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.NotResource if try(s.Sid, "") == "DenyS3OutsideProjectScope"
+      ][0]]) :
+      !can(regex("\\*", split("/", replace(r, "arn:aws:s3:::", ""))[0]))
+    ])
+    error_message = "no S3 allowlist entry may carry a wildcard in the bucket-name position; only object-key wildcards after the first slash are permitted"
+  }
+
+  # The bare state-bucket ARN must stay in the allowlist above (the S3 backend
+  # needs s3:ListBucket on the bucket), but bucket-level access is far more
+  # than listing -- s3:PutBucketPolicy there would grant any principal access
+  # to every project's state and defeat the object-prefix scoping entirely.
+  # Deny + NotAction pins bucket-level reach to three reads.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotAction if try(s.Sid, "") == "DenyStateBucketAdministration"
+      ][0]])) == toset([
+      "s3:ListBucket",
+      "s3:GetBucketLocation",
+      "s3:GetBucketVersioning",
+    ])
+    error_message = "on the shared state bucket ci_apply may perform exactly these three read actions; anything else -- PutBucketPolicy above all -- must stay denied"
+  }
+
+  # Bare bucket ARN, no trailing wildcard: this deny must not reach the state
+  # OBJECTS under cloud-hub-bucket-backup/, which the backend must read and
+  # write.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "DenyStateBucketAdministration"
+    ][0] == "arn:aws:s3:::reflective-opentofu-state"
+    error_message = "the state-bucket administration deny must name the bucket ARN alone, so it never matches the state objects the backend reads and writes"
+  }
+
+  # The trailing wildcard is the six-character suffix AWS assigns at creation,
+  # not laxity -- the full name path is still pinned.
+  assert {
+    condition = flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotResource if try(s.Sid, "") == "DenySecretsManagerOutsideProjectSecret"
+      ][0]]) == [
+      "arn:aws:secretsmanager:us-west-2:123456789012:secret:cloud-hub-backup/source-credentials-*",
+    ]
+    error_message = "Secrets Manager access must be bounded to this project's single source-credentials secret"
+  }
+
+  # Both entries required: SNS authorises subscription operations against the
+  # subscription ARN, not the topic ARN, so dropping the second breaks the
+  # provider's read of aws_sns_topic_subscription.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.NotResource if try(s.Sid, "") == "DenySNSOutsideProjectTopic"
+      ][0]])) == toset([
+      "arn:aws:sns:us-west-2:123456789012:cloud-hub-backup-alerts",
+      "arn:aws:sns:us-west-2:123456789012:cloud-hub-backup-alerts:*",
+    ])
+    error_message = "SNS access must be bounded to this project's alert topic and its subscriptions"
+  }
+}

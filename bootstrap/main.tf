@@ -334,6 +334,102 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "arn:aws:s3:::${var.archive_bucket_name}/*",
     ]
   }
+
+  # Bound the s3:* Allow above to the buckets this project owns.
+  #
+  # The Allow stays a wildcard on purpose: enumerating every S3 action the AWS
+  # provider issues across bucket creation, policy, versioning, Object Lock,
+  # lifecycle, logging, encryption and public-access-block is brittle, and a
+  # missing action surfaces as a mid-apply failure. Bounding the *resource*
+  # instead achieves least privilege without that fragility.
+  #
+  # Deny + NotResource reads as: deny s3:* on everything EXCEPT these ARNs. The
+  # resource element of a Deny matches when the request's resource is NOT in
+  # the listed set, and a Deny fires when action and resource both match, so a
+  # request against an unlisted bucket is denied and a request against a listed
+  # one falls through to the Allow. This is the safe polarity of the idiom --
+  # NotResource is dangerous with Allow, not with Deny.
+  #
+  # Account-level S3 actions are caught by the same mechanism, which is part of
+  # the point: s3:PutAccountPublicAccessBlock, s3:ListAllMyBuckets and
+  # s3:CreateJob take no resource ARN, so IAM evaluates their request resource
+  # as "*", which matches none of the specific ARNs below, so NotResource is
+  # satisfied and the Deny fires. Turning off the account's public access block
+  # was reachable through the old s3:* on "*"; it is not now.
+  #
+  # s3:ListAllMyBuckets is deliberately not excepted. The provider reads the
+  # buckets this project manages with HeadBucket/GetBucket* against a known
+  # name, not by enumerating the account. If a later task adds the plural
+  # aws_s3_buckets data source, add a narrow exception for that one action --
+  # do not widen this list.
+  statement {
+    sid     = "DenyS3OutsideProjectScope"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    not_resources = [
+      "arn:aws:s3:::${var.archive_bucket_name}",
+      "arn:aws:s3:::${var.archive_bucket_name}/*",
+      "arn:aws:s3:::${var.archive_bucket_name}-logs",
+      "arn:aws:s3:::${var.archive_bucket_name}-logs/*",
+      "arn:aws:s3:::reflective-opentofu-state",
+      "arn:aws:s3:::reflective-opentofu-state/cloud-hub-bucket-backup/*",
+    ]
+  }
+
+  # The bare state-bucket ARN has to appear in the allowlist above, because the
+  # S3 backend's documented IAM requirements include s3:ListBucket on the
+  # bucket itself (HeadObject/ListObjectsV2 during init and state refresh).
+  # That single entry is bucket-LEVEL, though, and bucket-level actions are far
+  # more than listing: s3:PutBucketPolicy on the shared state bucket would let
+  # ci_apply grant any principal full access to every project's state, which
+  # would defeat the object-prefix scoping above entirely, and
+  # s3:PutBucketVersioning would destroy the state-recovery mechanism the
+  # runbook depends on.
+  #
+  # Deny + NotAction inverts the allowlist onto actions: on this one bucket
+  # ARN, everything except these three reads is denied. Object-level requests
+  # are unaffected -- arn:aws:s3:::reflective-opentofu-state has no trailing
+  # wildcard, so it does not match .../cloud-hub-bucket-backup/prod.tfstate.
+  statement {
+    sid    = "DenyStateBucketAdministration"
+    effect = "Deny"
+    not_actions = [
+      "s3:ListBucket",
+      "s3:GetBucketLocation",
+      "s3:GetBucketVersioning",
+    ]
+    resources = ["arn:aws:s3:::reflective-opentofu-state"]
+  }
+
+  # Same resource-bounding treatment for the two lesser wildcards. The secret
+  # ARN carries a six-character random suffix AWS assigns at creation, so the
+  # trailing wildcard is required rather than lax -- it is the documented way
+  # to name a secret whose ARN is not yet known, and it still pins the full
+  # name path cloud-hub-backup/source-credentials.
+  statement {
+    sid     = "DenySecretsManagerOutsideProjectSecret"
+    effect  = "Deny"
+    actions = ["secretsmanager:*"]
+    not_resources = [
+      "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:cloud-hub-backup/source-credentials-*",
+    ]
+  }
+
+  # Both the topic ARN and its subscription children are listed: SNS
+  # authorises GetSubscriptionAttributes / SetSubscriptionAttributes /
+  # Unsubscribe against the SUBSCRIPTION ARN
+  # (arn:aws:sns:...:cloud-hub-backup-alerts:<uuid>), not the topic ARN, so
+  # omitting the second entry would deny the provider's read of
+  # aws_sns_topic_subscription and break every plan after the first apply.
+  statement {
+    sid     = "DenySNSOutsideProjectTopic"
+    effect  = "Deny"
+    actions = ["sns:*"]
+    not_resources = [
+      "arn:aws:sns:${var.aws_region}:${var.account_id}:cloud-hub-backup-alerts",
+      "arn:aws:sns:${var.aws_region}:${var.account_id}:cloud-hub-backup-alerts:*",
+    ]
+  }
 }
 
 resource "aws_iam_role_policy" "ci_apply_permissions" {
