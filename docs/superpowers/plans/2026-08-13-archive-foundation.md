@@ -396,7 +396,21 @@ Expected: PASS.
 Create `.pre-commit-config.yaml`:
 
 ```yaml
-# Hook tools are fetched by pre-commit; none need local installation.
+# NOT every hook tool is fetched by pre-commit. This file used to claim so and
+# it was wrong, which is how CI's `scan` job shipped unable to run.
+#
+# The pre-commit-hooks and gitleaks repos below are self-contained: pre-commit
+# installs everything they need. The four tofuutils hooks are not -- they are
+# `language: script` wrappers that call whatever `tofu`, `tflint` and `trivy`
+# are already on PATH. Those three must be installed separately:
+#
+#   * locally: `brew install opentofu tflint trivy` (or equivalent), then
+#     `tflint --init` once, to fetch the AWS ruleset .tflint.hcl declares;
+#   * in CI: see the installer steps in the `scan` job of
+#     .github/workflows/ci.yml, which pin the same versions.
+#
+# Without them the hooks fail with "command not found", not with a lint error,
+# so the failure looks like a broken config rather than a missing tool.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
@@ -418,6 +432,14 @@ repos:
       - id: tofu_fmt
       - id: tofu_validate
       - id: tofu_tflint
+      # `trivy config` for IaC misconfiguration, required by spec section on
+      # scanning. Taken from this same managed hook repo rather than a
+      # separate one: aquasecurity/trivy publishes no .pre-commit-hooks.yaml,
+      # so the tofuutils wrapper (which runs `trivy conf <dir> --exit-code=1`)
+      # is the maintained way to get it. Four checks are suppressed inline in
+      # the modules with the reason next to the resource -- search the .tf
+      # files for "trivy:ignore".
+      - id: tofu_trivy
 ```
 
 Create `.tflint.hcl`:
@@ -961,22 +983,21 @@ run "ci_apply_is_bounded_to_this_project" {
   }
 }
 
-run "archive_immutability_deny_does_not_block_bucket_creation" {
+run "archive_immutability_deny_keeps_object_lock_and_omits_versioning" {
   command = plan
 
-  # This Deny protects the archive's immutability, but it sits directly on the
-  # path that CREATES the archive. A later task declares
-  # aws_s3_bucket_versioning.archive, and object_lock_enabled = true at
-  # CreateBucket requires a versioned bucket, so denying
-  # s3:PutBucketVersioning here stops ci_apply from building the archive
-  # bucket at all -- a mid-apply AccessDenied on a module whose own tests
-  # pass, which is a miserable thing to diagnose. S3 already refuses to
-  # suspend versioning on an Object Lock bucket, so the Deny bought nothing
-  # for that cost.
+  # This Deny is what stops a bucket default retention on the archive (spec
+  # 4.2 forbids one; modules/archive-bucket's count = 0 documents that and
+  # enforces nothing). It also means ci_apply can never CREATE the archive
+  # bucket, because object_lock_enabled = true makes CreateBucket authorise
+  # against s3:PutBucketObjectLockConfiguration as well -- that is the
+  # deliberate design recorded above the statement in bootstrap/main.tf and in
+  # docs/bootstrap.md, not a defect to patch out.
   #
   # Set equality rather than a subset check, so this fails in both
-  # directions: re-adding s3:PutBucketVersioning breaks the build and fails
-  # here, and dropping one of the three real protections also fails here.
+  # directions: re-adding s3:PutBucketVersioning breaks CI's ability to
+  # correct versioning drift and fails here, and dropping one of the three
+  # real protections also fails here.
   assert {
     condition = toset(flatten([[
       for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
@@ -997,7 +1018,81 @@ run "archive_immutability_deny_does_not_block_bucket_creation" {
       for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
       s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
     ][0]]), "s3:PutBucketVersioning")
-    error_message = "s3:PutBucketVersioning must stay out of this deny: Object Lock requires versioning, so denying it makes the archive bucket uncreatable, and S3 already refuses to suspend versioning on an Object Lock bucket"
+    error_message = "s3:PutBucketVersioning must stay out of this deny: S3 already refuses to suspend versioning on an Object Lock bucket, and denying it would block CI from correcting versioning drift on the existing archive"
+  }
+
+  # Also subsumed by the set equality, and also kept for the diagnostic -- in
+  # the opposite direction, because this is the action someone is tempted to
+  # DELETE rather than add.
+  #
+  # It is the reason ci_apply cannot create the archive bucket
+  # (object_lock_enabled = true makes CreateBucket authorise against
+  # s3:PutBucketObjectLockConfiguration too), so the obvious way to "fix" a
+  # mid-apply AccessDenied on CreateBucket is to remove it here. Removing it
+  # also removes the only enforcement against a bucket default retention,
+  # which spec 4.2 forbids -- modules/archive-bucket's count = 0 documents the
+  # intent but stops nobody. The archive bucket is admin-created by design;
+  # see the comment above this statement in bootstrap/main.tf and step 5 of
+  # docs/bootstrap.md.
+  assert {
+    condition = contains(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "DenyArchiveImmutabilityWeakening"
+    ][0]]), "s3:PutBucketObjectLockConfiguration")
+    error_message = "s3:PutBucketObjectLockConfiguration must stay in this deny: it is the only thing preventing a bucket default retention on the archive, and the CreateBucket AccessDenied it causes is the intended admin-created-bucket design, not a bug to remove it for"
+  }
+}
+
+# --- fix D: the last two unbounded verbs --------------------------------------
+run "cloudwatch_and_chatbot_are_bounded_to_this_project" {
+  command = plan
+
+  # cloudwatch:* and chatbot:* were the last two actions granted on "*". The
+  # CloudWatch one is a denial-of-detection path: the archive-empty alarm is
+  # the only signal that the backup exists at all, and DeleteAlarms or
+  # DisableAlarmActions on "*" reaches it -- and every other team's alarms in
+  # the account.
+  #
+  # Both are now positive Allows against their own resource ARNs rather than
+  # wildcard Allows clawed back by a Deny, so anything unlisted fails closed.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "CloudWatchProjectAlarms"
+    ][0] == "arn:aws:cloudwatch:us-west-2:123456789012:alarm:cloud-hub-backup-*"
+    error_message = "CloudWatch access must be scoped to this project's own alarm ARNs"
+  }
+
+  # Chatbot ARNs have an EMPTY region field -- arn:aws:chatbot::<account>:... --
+  # because the service is global. A region inserted here produces an ARN that
+  # matches no real resource, so the grant silently stops applying and every
+  # Chatbot apply fails with AccessDenied.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "ChatbotProjectConfiguration"
+    ][0] == "arn:aws:chatbot::123456789012:chat-configuration/slack-channel/cloud-hub-backup-*"
+    error_message = "Chatbot access must be scoped to this project's own chat-configuration ARN, and Chatbot ARNs carry no region"
+  }
+
+  # The load-bearing assertion. Everything still granted on resources = ["*"]
+  # for these two services must be exactly the four actions that genuinely
+  # take no scopable resource ARN. Re-adding cloudwatch:* or chatbot:* to the
+  # wildcard statement fails here, and so does quietly widening this list.
+  assert {
+    condition = toset([
+      for a in flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([try(s.Action, [])])
+        if s.Effect == "Allow" && flatten([try(s.Resource, [])]) == ["*"]
+      ]) : a if startswith(a, "cloudwatch:") || startswith(a, "chatbot:")
+      ]) == toset([
+      "cloudwatch:DescribeAlarms",
+      "chatbot:CreateSlackChannelConfiguration",
+      "chatbot:DescribeSlackChannelConfigurations",
+      "chatbot:ListTagsForResource",
+    ])
+    error_message = "only the four CloudWatch/Chatbot actions that take no resource ARN may be granted on \"*\"; everything else belongs on the project alarm or chat-configuration ARN"
   }
 }
 ```
@@ -1258,9 +1353,17 @@ resource "aws_iam_role" "ci_apply" {
   depends_on = [aws_iam_openid_connect_provider.github]
 }
 
-# Non-IAM infrastructure actions: S3, Secrets Manager containers, SNS,
-# CloudWatch and Chatbot. None of these can grant broader account access than
-# they name, so a wildcard resource carries no escalation risk.
+# Non-IAM infrastructure actions: S3, Secrets Manager containers and SNS.
+# Each of these three keeps a wildcard resource on the Allow and is bounded by
+# a Deny + NotResource statement further down, because enumerating every API
+# the AWS provider issues for them is brittle and a missing action surfaces as
+# a mid-apply failure.
+#
+# CloudWatch and Chatbot are NOT in this statement. They are granted below
+# against their own resource ARNs instead -- see the two pairs of statements
+# after this one. Their action sets are small and stable enough to allowlist
+# positively, which fails closed on anything unlisted rather than relying on a
+# Deny to claw the wildcard back.
 data "aws_iam_policy_document" "ci_apply_permissions" {
   statement {
     effect = "Allow"
@@ -1273,8 +1376,103 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "secretsmanager:UntagResource",
       "secretsmanager:UpdateSecret",
       "sns:*",
-      "cloudwatch:*",
-      "chatbot:*",
+    ]
+    resources = ["*"]
+  }
+
+  # --- CloudWatch, bounded to this project's own alarms ----------------------
+  #
+  # cloudwatch:* on "*" was the last-but-one unbounded verb here. It is not an
+  # escalation path -- CloudWatch cannot grant access to anything -- but it is
+  # a denial-of-DETECTION path, which for this project is not cosmetic: the
+  # single alarm this plan ships (cloud-hub-backup-archive-empty) is the only
+  # thing that proves the archive is not empty. With cloudwatch:* on "*", a
+  # compromised CI run could DeleteAlarms or DisableAlarmActions on that alarm
+  # -- or on any other team's alarm in the account -- and nothing would ever
+  # page.
+  #
+  # Scoped positively rather than with a Deny + NotResource: every CloudWatch
+  # action that can mutate an alarm takes the alarm ARN (verified against the
+  # AWS service reference for cloudwatch: DeleteAlarms, PutMetricAlarm,
+  # SetAlarmState, EnableAlarmActions, DisableAlarmActions, TagResource,
+  # UntagResource, ListTagsForResource, DescribeAlarmHistory all authorise
+  # against the alarm resource type), so naming the resource is sufficient and
+  # anything unlisted is simply not granted.
+  #
+  # The name is a cloud-hub-backup-* prefix, matching the convention the IAM
+  # resource scope already uses, so a later plan adding a second alarm needs no
+  # bootstrap change.
+  statement {
+    sid       = "CloudWatchProjectAlarms"
+    effect    = "Allow"
+    actions   = ["cloudwatch:*"]
+    resources = ["arn:aws:cloudwatch:${var.aws_region}:${var.account_id}:alarm:cloud-hub-backup-*"]
+  }
+
+  # THIS ACTION RESISTS SCOPING, AND IT IS THE ONLY CLOUDWATCH ONE THAT DOES.
+  #
+  # cloudwatch:DescribeAlarms accepts the alarm resource type, but the provider
+  # issues it as a LIST call while reading aws_cloudwatch_metric_alarm, and a
+  # list call that is authorised against a specific ARN fails when the request
+  # is not filtered to exactly that ARN. Granting it only on the alarm ARN
+  # above would risk an AccessDenied on refresh -- the failure class this repo
+  # has already hit twice with Denies that passed every structural test.
+  #
+  # It is a read, and it returns alarm configuration and state, not data. That
+  # is the whole of what stays account-wide for CloudWatch.
+  statement {
+    sid       = "CloudWatchResourcelessReads"
+    effect    = "Allow"
+    actions   = ["cloudwatch:DescribeAlarms"]
+    resources = ["*"]
+  }
+
+  # --- Chatbot, bounded to this project's own channel configuration ----------
+  #
+  # Chatbot ARNs carry no region -- arn:aws:chatbot::<account>:... with the
+  # region field empty -- because the service is global. Getting that wrong
+  # produces an ARN that matches nothing, so the Deny/Allow silently stops
+  # applying; the format is taken from the AWS service reference, not guessed.
+  #
+  # Update, Delete, Tag, Untag, Associate, Disassociate and ListAssociations
+  # all authorise against the ChatbotConfiguration resource type, so this
+  # covers everything CI does to a configuration once it exists.
+  statement {
+    sid     = "ChatbotProjectConfiguration"
+    effect  = "Allow"
+    actions = ["chatbot:*"]
+    resources = [
+      "arn:aws:chatbot::${var.account_id}:chat-configuration/slack-channel/cloud-hub-backup-*",
+    ]
+  }
+
+  # THESE THREE CHATBOT ACTIONS RESIST SCOPING. They take no resource ARN at
+  # all in the AWS service reference, so there is nothing to name:
+  #
+  #   * chatbot:CreateSlackChannelConfiguration -- a WRITE, and the one that
+  #     cannot be bounded. Creation names the configuration in the request
+  #     body, not as a resource, so IAM authorises it against "*".
+  #   * chatbot:DescribeSlackChannelConfigurations -- the provider's read; a
+  #     list call, same shape as cloudwatch:DescribeAlarms above.
+  #   * chatbot:ListTagsForResource -- reads tags. Unlike CloudWatch's
+  #     same-named action, Chatbot's takes no resource type.
+  #
+  # The unscopable Create is not as bad as it reads, and the reason is
+  # structural rather than hopeful: a channel configuration must be given an
+  # IAM role, and iam:PassRole above is gated to cloud-hub-backup-* roles that
+  # only bootstrap can author. CI can therefore create a configuration with a
+  # name outside this project, but it cannot hand it any permissions bootstrap
+  # did not already choose. Residual, accepted and worth knowing: such a
+  # configuration could subscribe to an SNS topic and mirror its notifications
+  # into a Slack channel -- bounded in turn by DenySNSOutsideProjectTopic,
+  # which limits sns:* to this project's alert topic.
+  statement {
+    sid    = "ChatbotResourcelessActions"
+    effect = "Allow"
+    actions = [
+      "chatbot:CreateSlackChannelConfiguration",
+      "chatbot:DescribeSlackChannelConfigurations",
+      "chatbot:ListTagsForResource",
     ]
     resources = ["*"]
   }
@@ -1420,27 +1618,71 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # needs s3:PutBucketPolicy account-wide to manage the archive's policy at
   # all, so neither of those can be denied globally.
   #
+  # THE ARCHIVE BUCKET IS ADMIN-CREATED BY DESIGN. CI CAN NEVER CREATE IT.
+  #
+  # That is a direct consequence of this statement, and it is intended. Read
+  # this before concluding the Deny is broken.
+  #
+  # modules/archive-bucket sets object_lock_enabled = true on
+  # aws_s3_bucket.archive. That makes the provider send the
+  # x-amz-bucket-object-lock-enabled header on CreateBucket, and S3 authorises
+  # that ONE call against s3:CreateBucket plus BOTH s3:PutBucketVersioning and
+  # s3:PutBucketObjectLockConfiguration. s3:PutBucketObjectLockConfiguration is
+  # denied here, so a CreateBucket issued by ci_apply fails with AccessDenied
+  # however much else is granted. An earlier fix removed only the versioning
+  # action from this Deny and left a comment claiming CI could then create the
+  # bucket; it could not, because this action was still here. The fix was
+  # half-applied, and the comment was the wrong half to keep.
+  #
+  # What CI CAN do, which is why this is a design and not a defect: manage the
+  # bucket once it exists. Every later plan and apply only READS it --
+  # HeadBucket, GetBucketVersioning, GetObjectLockConfiguration,
+  # GetBucketPolicy, GetBucketLogging -- and this Deny touches no read. Drift
+  # on the sub-resources CI does own (versioning, policy, encryption, logging,
+  # public access block) still converges normally.
+  #
+  # So docs/bootstrap.md step 5 has an ADMINISTRATOR run the first apply of
+  # envs/prod, and that is not only a Chatbot precaution. Three later changes
+  # also mean a fresh CreateBucket and therefore also need an admin apply:
+  #
+  #   * renaming archive_bucket_name -- S3 bucket names are globally unique, so
+  #     docs/bootstrap.md warns this may be forced on the operator;
+  #   * rebuilding the bucket after a destroy;
+  #   * standing up a second environment from the same modules.
+  #
+  # Push any of those through CI and the apply dies partway with AccessDenied
+  # on CreateBucket, after the log bucket has already been created, leaving a
+  # half-built environment. The remedy is an administrator-run apply followed
+  # by handing the state back to CI -- NOT deleting an action from this list.
+  #
+  # Why the action stays rather than being dropped to unblock CI: it is the
+  # only thing that actually prevents a bucket DEFAULT RETENTION, which spec
+  # 4.2 forbids because it would require a Content-MD5 or checksum header on
+  # every upload and would lock failed partial snapshots for 180 days as
+  # unremovable garbage. modules/archive-bucket declares
+  # aws_s3_bucket_object_lock_configuration.archive with count = 0, and that
+  # DOCUMENTS the intent while enforcing nothing -- changing the count to 1 is
+  # a one-character edit. This Deny is the enforcement, and
+  # bootstrap/tests/oidc.tftest.hcl asserts the action is present so that
+  # deleting it fails the suite rather than passing quietly.
+  #
   # s3:PutBucketVersioning IS DELIBERATELY ABSENT -- DO NOT "TIGHTEN" IT BACK IN.
   #
-  # It looks like it belongs here and it does not. Two reasons, and the first
-  # one is a build break, not a preference:
+  # It is not what makes the bucket admin-created; the Object Lock action above
+  # already does that on its own. Two reasons it stays out:
   #
-  #   1. It makes the archive module unappliable. A later task in this plan
-  #      declares aws_s3_bucket_versioning.archive, and Object Lock requires
-  #      versioning -- aws_s3_bucket.archive sets object_lock_enabled = true at
-  #      CreateBucket, which S3 only accepts on a versioned bucket. Denying the
-  #      action means ci_apply cannot create the archive bucket at all. The
-  #      failure is a mid-apply AccessDenied on a module that passes its own
-  #      tests, so it will not be obvious where it came from.
-  #   2. It protected nothing. S3 itself refuses to suspend versioning on a
-  #      bucket with Object Lock enabled. The guarantee this Deny appeared to
-  #      add was already enforced one layer down, by the service.
+  #   1. It protects nothing. S3 itself refuses to suspend versioning on a
+  #      bucket with Object Lock enabled, so the guarantee it appeared to add
+  #      was already enforced one layer down, by the service.
+  #   2. It would break a converge CI is otherwise entitled to do.
+  #      aws_s3_bucket_versioning.archive is a resource CI manages on the
+  #      existing bucket, so denying the action turns any drift correction into
+  #      a mid-apply AccessDenied on a module that passes its own tests.
   #
-  # So it cost the build and bought nothing. The other three stay: the plan
-  # deliberately creates neither an object-lock configuration nor a lifecycle
-  # rule on the archive bucket (both are declared with count = 0 precisely so
-  # their absence is testable), and BypassGovernanceRetention is never
-  # legitimate from CI.
+  # The other three stay. No lifecycle rule belongs on the archive either (also
+  # count = 0, spec 2.3: in an Object Lock bucket an Expiration action hides
+  # objects while still billing for them), and s3:BypassGovernanceRetention is
+  # never legitimate from CI.
   statement {
     sid    = "DenyArchiveImmutabilityWeakening"
     effect = "Deny"
@@ -1712,7 +1954,7 @@ output "chatbot_role_arn" {
 cd bootstrap && tofu init && tofu test
 ```
 
-Expected: `Success! 7 passed, 0 failed.`
+Expected: `Success! 8 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the wildcard guard actually fires**
 
@@ -1728,7 +1970,7 @@ Expected: FAIL on **two** assertions — `apply role subject must be exactly the
 cd bootstrap && tofu test
 ```
 
-Expected: back to `Success! 7 passed`.
+Expected: back to `Success! 8 passed`.
 
 - [ ] **Step 6: Commit**
 
@@ -1931,6 +2173,16 @@ terraform {
 
 # Object Lock is deliberately absent: S3 will not deliver server access logs
 # to a bucket with Object Lock enabled.
+#
+# trivy AVD-AWS-0090 ("S3 Data should be versioned") is declined here and only
+# here. Server access logs are written once under keys S3 generates to be
+# unique, so no object is ever overwritten and there is no prior version for
+# versioning to preserve. It would, however, defeat the expire-access-logs
+# lifecycle rule below: expiration on a versioned bucket adds a delete marker
+# instead of freeing storage, so the logs would be billed forever. The archive
+# bucket itself IS versioned -- Object Lock requires it -- so this suppression
+# does not weaken the data that matters.
+#trivy:ignore:AVD-AWS-0090
 resource "aws_s3_bucket" "logs" {
   bucket              = var.bucket_name
   object_lock_enabled = false
@@ -2367,6 +2619,12 @@ resource "aws_s3_bucket_ownership_controls" "archive" {
 # SSE-S3 rather than KMS: Object Lock does not protect against losing a KMS
 # key, and a CMK would add per-request cost across ~51 TB in exchange for
 # control this archive does not need.
+#
+# trivy AVD-AWS-0132 ("S3 encryption should use Customer Managed Keys") is the
+# generic form of the advice this comment deliberately declines. Suppressed
+# rather than silenced globally, so the exception is visible at the resource
+# it applies to and a NEW unencrypted bucket elsewhere would still fail.
+#trivy:ignore:AVD-AWS-0132
 resource "aws_s3_bucket_server_side_encryption_configuration" "archive" {
   bucket = aws_s3_bucket.archive.id
   rule {
@@ -2418,7 +2676,7 @@ output "snapshot_prefix" {
 cd modules/archive-bucket && tofu init && tofu test
 ```
 
-Expected: `Success! 7 passed, 0 failed.`
+Expected: `Success! 8 passed, 0 failed.`
 
 - [ ] **Step 5: Prove the no-default-retention guard fires**
 
@@ -2580,6 +2838,58 @@ run "insecure_transport_denied" {
       if s.Sid == "DenyInsecureTransport"
     ][0] == "false"
     error_message = "non-TLS access must be denied"
+  }
+}
+
+# Until this run existed, no assertion in this file looked at a Resource at
+# all. Every check above selects a statement by Sid and then inspects its
+# actions or conditions, so the policy could have named the wrong bucket
+# entirely -- or dropped the "/*" object suffix, which turns an object-level
+# deny into a bucket-level one that matches no object request -- and the whole
+# suite would still have passed. On a policy whose job is to keep ~51 TB from
+# being deleted or over-retained, that is the assertion most worth having.
+#
+# Literal ARNs built from the `bucket_name` variable at the top of this file,
+# not interpolated from it: interpolating would make the expectation track any
+# change to local.bucket_arn's construction, which is exactly the mistake being
+# guarded against.
+run "every_statement_is_scoped_to_this_bucket" {
+  command = plan
+
+  # Object-level: retention is set per object, so a bucket-ARN-only resource
+  # here would match nothing and the retention cap would be inert.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Resource if s.Sid == "DenyExcessiveRetention"
+    ][0] == "arn:aws:s3:::example-cloud-hub-archive/*"
+    error_message = "the retention cap must be scoped to the objects of this bucket, with the /* suffix"
+  }
+
+  # Object-level for the same reason: s3:DeleteObject and
+  # s3:DeleteObjectVersion are authorised against the object ARN.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Resource if s.Sid == "DenyDeleteExceptCleanupRole"
+    ][0] == "arn:aws:s3:::example-cloud-hub-archive/*"
+    error_message = "the delete deny must be scoped to the objects of this bucket, with the /* suffix"
+  }
+
+  # Both ARNs here, and this is the one statement where that matters: it denies
+  # s3:* over plaintext, which includes bucket-level calls such as
+  # GetBucketPolicy as well as object-level ones. Dropping the bare bucket ARN
+  # would leave bucket-level requests reachable over HTTP. toset() because a
+  # two-element Resource renders as a JSON list whose order is not guaranteed.
+  assert {
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.archive.json).Statement :
+      s.Resource if s.Sid == "DenyInsecureTransport"
+      ][0]) == toset([
+      "arn:aws:s3:::example-cloud-hub-archive",
+      "arn:aws:s3:::example-cloud-hub-archive/*",
+    ])
+    error_message = "the insecure-transport deny must cover both the bucket and its objects"
   }
 }
 ```
@@ -2795,6 +3105,15 @@ Create `modules/archive-bucket/secrets.tf`:
 #   )"
 #
 # OpenTofu never sees the value, so it never enters state.
+#
+# trivy AVD-AWS-0098 ("Secrets Manager should use customer managed keys")
+# wants a CMK here. Declined for the same reason as the archive bucket's
+# SSE-S3 choice: the default aws/secretsmanager key already encrypts the
+# value at rest, and a CMK would add a key whose loss or policy mistake is a
+# new way to lose access to a credential that is rewritten out-of-band before
+# every run anyway. The threat this module actually guards against is the
+# value reaching OpenTofu state, which is handled above.
+#trivy:ignore:AVD-AWS-0098
 resource "aws_secretsmanager_secret" "source_credentials" {
   name        = "cloud-hub-backup/source-credentials"
   description = "Temporary read credentials for the 2i2c source account. Value set out-of-band, never by OpenTofu."
@@ -2825,7 +3144,7 @@ output "source_credentials_secret_name" {
 cd modules/archive-bucket && tofu test
 ```
 
-Expected: `Success! 10 passed, 0 failed.`
+Expected: `Success! 11 passed, 0 failed.`
 
 - [ ] **Step 5: Confirm the forbidden-resource guard actually fires**
 
@@ -3170,6 +3489,17 @@ locals {
   chatbot_enabled = var.slack_workspace_id != "" && var.slack_channel_id != "" && var.chatbot_role_arn != ""
 }
 
+# trivy AVD-AWS-0095 ("Unencrypted SNS topic") wants kms_master_key_id set.
+# Declined, and the reason is not only that alarm notifications carry no
+# secrets -- an alarm name, a state transition and a threshold. SSE on SNS
+# needs a customer-managed key, because the AWS-managed alias/aws/sns key has
+# no policy hook for other services, and both publishers here are services:
+# CloudWatch alarms and, downstream, Chatbot. Getting that key policy wrong
+# makes SNS reject the publish silently, which for an ALERT topic means the
+# failure mode is "no alert ever arrives" -- the exact silent state the
+# precondition below exists to prevent. Adding the key is a design change for
+# the owner to weigh, not a lint fix.
+#trivy:ignore:AVD-AWS-0095
 resource "aws_sns_topic" "alerts" {
   name = "cloud-hub-backup-alerts"
   tags = var.tags
@@ -3265,7 +3595,7 @@ output "alert_topic_arn" {
 cd modules/observability && tofu init && tofu test
 ```
 
-Expected: `Success! 7 passed, 0 failed.`
+Expected: `Success! 8 passed, 0 failed.`
 
 - [ ] **Step 5: Commit**
 
@@ -3550,8 +3880,9 @@ aws s3api put-bucket-versioning \
 Creates the GitHub OIDC provider, the two CI roles, and — with
 `enable_chatbot=true` — the AWS Chatbot service role.
 
-> **`archive_bucket_name` must be identical here and in
-> `envs/prod/terraform.tfvars`.** CI's entire S3 permission scoping is derived
+> **`archive_bucket_name` must be identical in three places: here, in
+> `envs/prod/terraform.tfvars` (step 5), and in the `ARCHIVE_BUCKET_NAME`
+> repository variable (step 3).** CI's entire S3 permission scoping is derived
 > from **bootstrap's** copy: the apply role's allowlist and its
 > archive-immutability Deny are both built from this value. The two roots
 > declare the variable separately with matching defaults, and nothing checks
@@ -3559,7 +3890,9 @@ Creates the GitHub OIDC provider, the two CI roles, and — with
 > in one is visibly incomplete. S3 bucket names are globally unique, so if
 > `reflective-cloud-hub-archive` is taken you *will* have to change it — and a
 > mismatch scopes CI to a bucket that does not exist while leaving the real one
-> both unprotected and unwritable by CI.
+> both unprotected and unwritable by CI. The `ARCHIVE_BUCKET_NAME` variable is
+> the copy that is easiest to forget, because `terraform.tfvars` is gitignored
+> and CI never reads it.
 
 ```bash
 cd bootstrap
@@ -3572,6 +3905,52 @@ tofu apply \
 ```
 
 Record the two CI role ARNs from the output.
+
+> **`bootstrap/` has no `backend.tf`, so its state is a local file on whichever
+> machine you just ran this on.** That file — `bootstrap/terraform.tfstate` —
+> is unversioned, unlocked, and gitignored, and it is the only record of the
+> GitHub OIDC provider and every IAM role bootstrap owns (three today; five
+> once the operational roles in `main.tf`'s TODO block arrive). `envs/prod`
+> uses the shared S3 backend; this root deliberately does not, because it is
+> what creates the credentials that reach that backend.
+>
+> **Back the file up, or know the recovery path.** Lose it and re-running
+> `tofu apply` here does not re-converge — it fails with `EntityAlreadyExists`
+> on the first resource, because the objects exist in AWS and nothing in state
+> says so. Two ways back:
+>
+> 1. **Import** (preferred; changes nothing in AWS):
+>
+> ```bash
+> cd bootstrap
+> tofu import aws_iam_openid_connect_provider.github \
+>   arn:aws:iam::<your-12-digit-account-id>:oidc-provider/token.actions.githubusercontent.com
+> tofu import aws_iam_role.ci_plan  cloud-hub-backup-ci-plan
+> tofu import aws_iam_role.ci_apply cloud-hub-backup-ci-apply
+> tofu import 'aws_iam_role.chatbot[0]' cloud-hub-backup-chatbot
+> tofu import aws_iam_role_policy.ci_plan_state          cloud-hub-backup-ci-plan:state-lock
+> tofu import aws_iam_role_policy.ci_plan_deny_dataplane cloud-hub-backup-ci-plan:deny-dataplane-reads
+> tofu import aws_iam_role_policy.ci_apply_permissions   cloud-hub-backup-ci-apply:infrastructure
+> tofu import aws_iam_role_policy_attachment.ci_plan_readonly \
+>   cloud-hub-backup-ci-plan/arn:aws:iam::aws:policy/ReadOnlyAccess
+> tofu import 'aws_iam_role_policy_attachment.chatbot_readonly[0]' \
+>   cloud-hub-backup-chatbot/arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+> ```
+>
+> Pass the same `-var` flags as the apply above, and drop the two
+> `chatbot` lines if you applied with `enable_chatbot=false`. Then `tofu plan`
+> should report no changes.
+>
+> 2. **Delete and re-create.** Deleting the OIDC provider first is what
+> matters — it is the one resource that cannot be replaced while a duplicate
+> exists, and `aws iam delete-open-id-connect-provider --open-id-connect-
+> provider-arn <arn>` removes it. Every in-flight CI run loses its ability to
+> assume a role until the re-apply finishes.
+>
+> Moving this root onto the S3 backend would remove the problem, but it is a
+> design decision (it makes bootstrap depend on the bucket whose access it
+> grants), not a fix — raise it with the repository owner rather than adding a
+> `backend.tf` here.
 
 `enable_chatbot=true` creates `cloud-hub-backup-chatbot`, the role AWS Chatbot
 assumes to render alarm context in Slack. It belongs here rather than in
@@ -3587,11 +3966,56 @@ Confirm the role name matches what `envs/prod` constructs — the
 
 ## 3. Configure GitHub
 
-- Add repository **variables** `AWS_PLAN_ROLE_ARN` and `AWS_APPLY_ROLE_ARN`
-  with the ARNs from step 2. These are not secrets.
-- Create a repository **environment** named `prod` with required reviewers.
-  The apply role's trust policy only accepts tokens issued to this
-  environment, so the reviewer gate is what protects `apply`.
+### Repository variables
+
+Both workflows read every input from repository **variables** (Settings →
+Secrets and variables → Actions → Variables). None of these is a secret.
+
+Set all of them in one sitting. A missing variable does not fail closed: it
+expands to the empty string, so the run either dies on a validation rule or —
+worse, for `ARCHIVE_BUCKET_NAME` — silently falls back to a default and plans
+against the wrong bucket. Missing any of these makes the first CI run red.
+
+| Variable | Value | Used by |
+| --- | --- | --- |
+| `AWS_PLAN_ROLE_ARN` | `ci_plan_role_arn` from step 2 | `ci.yml` (plan) |
+| `AWS_APPLY_ROLE_ARN` | `ci_apply_role_arn` from step 2 | `apply.yml` |
+| `AWS_ACCOUNT_ID` | the 12-digit backup account ID | both |
+| `ARCHIVE_BUCKET_NAME` | the **same** value passed to bootstrap in step 2 | both |
+| `SLACK_WORKSPACE_ID` | from step 4 | both |
+| `SLACK_CHANNEL_ID` | from step 4 | both |
+| `ALERT_EMAIL` | optional; leave unset when Slack is the only channel | both |
+
+`ARCHIVE_BUCKET_NAME` is the third place this one value is written down —
+bootstrap's `-var` in step 2, `envs/prod/terraform.tfvars` in step 5, and this
+variable — and nothing checks that the three agree. `terraform.tfvars` is
+gitignored, so CI never sees step 5's copy; if this variable is unset, CI uses
+the default in `envs/prod/variables.tf` instead. An operator who had to pick a
+different globally-unique name and set it only in `terraform.tfvars` therefore
+gets an administrator applying bucket A while CI plans bucket B **against the
+same state** — a plan that reads as a *replace* of an Object Lock bucket. Set
+this variable from the same value every time.
+
+Leave `ALERT_EMAIL` unset rather than blank-but-present if you are not using
+email; the observability module's precondition treats an empty string as "no
+email channel" and requires Slack to be fully configured instead.
+
+### The `prod` environment
+
+Create a repository **environment** named `prod` and configure both of these:
+
+- **Required reviewers.** The apply role's trust policy only accepts tokens
+  issued to this environment, so this reviewer gate is what protects `apply`.
+- **Deployment branches and tags → Selected branches → `main`.** This is not
+  optional hardening. The design gates apply on `main` *plus* environment
+  approval, but `.github/workflows/apply.yml` is a bare `workflow_dispatch`
+  with no ref restriction — nothing in the repository stops someone
+  dispatching it against an arbitrary branch. The environment's branch rule is
+  where that half of the gate actually lives: GitHub refuses to run a job in
+  the environment when the run's ref is not on the list, so the OIDC token is
+  never issued. Configure it here and the trigger needs no change; skip it and
+  a single approval is all that separates any pushed branch from a production
+  apply.
 
 ## 4. Authorize AWS Chatbot for Slack, if using Slack
 
@@ -3624,7 +4048,51 @@ Skip this entirely to rely on the email subscription alone.
 ## 5. Apply the archive foundation
 
 Set `archive_bucket_name` in `terraform.tfvars` to the same value passed to
-bootstrap in step 2 (see the note there).
+bootstrap in step 2 and set as `ARCHIVE_BUCKET_NAME` in step 3 (see the notes
+there).
+
+> ### This apply is irreversible. Read this before running it.
+>
+> Step 4's warning is about a *recoverable* Chatbot problem. This one is not
+> recoverable by anyone, including AWS Support and the account root user.
+>
+> - **Object Lock is switched on permanently.** `aws_s3_bucket.archive` sets
+>   `object_lock_enabled = true`. S3 offers no API to turn it off again. The
+>   bucket is in this mode for the rest of its life.
+> - **Versioning is switched on permanently.** Object Lock requires it, so S3
+>   refuses to suspend it afterwards.
+> - **What that costs later:** once the pipeline starts applying
+>   **COMPLIANCE**-mode retention to objects, those object versions cannot be
+>   deleted or shortened by any principal until their retain-until date — 180
+>   days per the design, capped at 200 by the bucket policy. The bucket cannot
+>   be emptied or deleted while they exist. A mistake in the retention value
+>   is not a rollback, it is a wait.
+> - **What is still cheap:** at the end of *this* apply the bucket is empty,
+>   so tearing it down now costs nothing. That stops being true the first time
+>   the pipeline writes and locks an object.
+>
+> Read `tofu plan` before `tofu apply`, and check `archive_bucket_name` in the
+> plan output is the name you intend. It is the one value here you cannot fix
+> by editing and re-applying.
+
+> **Run this first apply as an administrator, not through CI — and this is not
+> only the Chatbot precaution from step 4.** The archive bucket is
+> **admin-created by design**: `ci_apply`'s `DenyArchiveImmutabilityWeakening`
+> statement denies `s3:PutBucketObjectLockConfiguration` on the archive bucket
+> ARN, and creating a bucket with Object Lock enabled authorises against that
+> action as well as `s3:CreateBucket`. CI therefore **cannot create this
+> bucket, ever**, and that is deliberate — the same Deny is the only thing
+> preventing a bucket default retention, which the design forbids.
+>
+> CI can *manage* the bucket perfectly well once it exists: every later plan
+> and apply only reads it, and reads are untouched by the Deny.
+>
+> Anything that needs a fresh `CreateBucket` needs an administrator again:
+> renaming `archive_bucket_name`, rebuilding after a destroy, or standing up a
+> second environment. Run one of those through `apply.yml` and the job fails
+> partway with `AccessDenied` on `CreateBucket`, after the log bucket has
+> already been created. The fix is to apply that change as an administrator —
+> **not** to remove the action from the Deny in `bootstrap/main.tf`.
 
 ```bash
 cd envs/prod
@@ -3825,6 +4293,15 @@ jobs:
             fi
           done
 
+  # Four of the pre-commit hooks -- tofu_fmt, tofu_validate, tofu_tflint and
+  # tofu_trivy -- shell out to binaries that pre-commit does NOT fetch. The
+  # tofuutils/pre-commit-opentofu hooks are `language: script`: pre-commit
+  # clones the repo and runs the wrapper, and the wrapper then calls whatever
+  # `tofu`, `tflint` and `trivy` are already on PATH. ubuntu-latest ships none
+  # of the three, so without these installer steps this job fails on the first
+  # OpenTofu hook with "tofu: command not found" -- which is exactly what it
+  # did before, and which nobody noticed locally, where all three happen to be
+  # installed. Keep the versions here in step with the `test` job's tofu.
   scan:
     runs-on: ubuntu-latest
     steps:
@@ -3835,6 +4312,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      # The linters' own official actions, rather than a hand-rolled curl of a
+      # release tarball: both are maintained by the tool's own organisation,
+      # both pin an exact version, and both put the binary on PATH where the
+      # pre-commit wrappers look for it. A manual download would have to
+      # re-implement the checksum and PATH handling they already do.
+      - uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: v0.64.0
+
+      # tflint refuses to run a ruleset it has not downloaded, and .tflint.hcl
+      # declares the AWS ruleset. github_token is not optional in practice:
+      # plugin downloads come from the GitHub releases API, which rate-limits
+      # anonymous callers hard enough to make this step flaky without it.
+      - name: Install tflint plugins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+
+      - uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.74.0
 
       - name: Run pre-commit hooks
         uses: pre-commit/action@v3.0.1
@@ -3865,6 +4368,25 @@ jobs:
         env:
           TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+          # envs/prod/terraform.tfvars is gitignored, so without this CI falls
+          # back to the default in envs/prod/variables.tf. S3 bucket names are
+          # globally unique and docs/bootstrap.md warns the operator may be
+          # forced to change it -- in which case the administrator applies
+          # bucket A while CI plans bucket B against the same state, and the
+          # plan reads as a REPLACE of an Object Lock bucket holding ~51 TB.
+          # This is the third place the value is coupled (bootstrap's copy,
+          # envs/prod's copy, and here); set ARCHIVE_BUCKET_NAME as a
+          # repository variable so all three agree from one source.
+          TF_VAR_archive_bucket_name: ${{ vars.ARCHIVE_BUCKET_NAME }}
+          # Slack is this project's primary alert channel and alert_email is
+          # optional (see modules/observability's precondition on
+          # aws_sns_topic.alerts). Without these two, a plan run where
+          # ALERT_EMAIL is unset -- the expected configuration -- fails that
+          # precondition even though apply, which sets both, succeeds. Both
+          # jobs must configure the same channel set so plan reflects what
+          # apply will actually do.
+          TF_VAR_slack_workspace_id: ${{ vars.SLACK_WORKSPACE_ID }}
+          TF_VAR_slack_channel_id: ${{ vars.SLACK_CHANNEL_ID }}
         run: |
           tofu init
           tofu plan -no-color
@@ -3927,6 +4449,13 @@ jobs:
         env:
           TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
           TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+          # Must be set, and must match the value bootstrap was applied with.
+          # terraform.tfvars is gitignored, so an unset variable silently falls
+          # back to the default in envs/prod/variables.tf -- and if the
+          # operator had to pick a different globally-unique name, this apply
+          # would then try to REPLACE the archive bucket. See the same note in
+          # ci.yml's plan job and step 3 of docs/bootstrap.md.
+          TF_VAR_archive_bucket_name: ${{ vars.ARCHIVE_BUCKET_NAME }}
           TF_VAR_slack_workspace_id: ${{ vars.SLACK_WORKSPACE_ID }}
           TF_VAR_slack_channel_id: ${{ vars.SLACK_CHANNEL_ID }}
         run: |
