@@ -87,8 +87,6 @@ locals {
 
   # Constructed from the name rather than read from the resource, so the
   # bucket policy in policy.tf renders to fully-known JSON at plan time and
-  # its deny statements can be asserted without applying anything. Not yet
-  # referenced in this module: policy.tf is added in Task 5.
-  # tflint-ignore: terraform_unused_declarations
+  # its deny statements can be asserted without applying anything.
   bucket_arn = "arn:aws:s3:::${var.bucket_name}"
 }

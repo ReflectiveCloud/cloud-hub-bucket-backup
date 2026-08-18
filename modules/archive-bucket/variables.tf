@@ -13,9 +13,6 @@ variable "log_prefix" {
   description = "Prefix under which access logs are delivered."
 }
 
-# Not yet referenced in this module: the bucket policy that reads it is
-# added in Task 5.
-# tflint-ignore: terraform_unused_declarations
 variable "cleanup_role_arn" {
   type        = string
   description = <<-EOT
@@ -24,9 +21,6 @@ variable "cleanup_role_arn" {
   EOT
 }
 
-# Not yet referenced in this module: the bucket policy that reads it is
-# added in Task 5.
-# tflint-ignore: terraform_unused_declarations
 variable "max_retention_days" {
   type        = number
   description = <<-EOT
