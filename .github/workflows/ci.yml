@@ -1,0 +1,98 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # No AWS credentials at all. Every test skips provider credential
+  # validation, so this job runs on fork pull requests safely.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: pip install -r tests/requirements.txt
+
+      - name: Check formatting
+        run: tofu fmt -recursive -check -diff
+
+      - name: Repo safety suite
+        run: python3 -m pytest tests/ -v
+
+      - name: Module and bootstrap tests
+        run: |
+          set -euo pipefail
+          for dir in bootstrap modules/*/; do
+            if compgen -G "${dir}/tests/*.tftest.hcl" > /dev/null; then
+              echo "::group::tofu test ${dir}"
+              (cd "${dir}" && tofu init -backend=false && tofu test)
+              echo "::endgroup::"
+            fi
+          done
+
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run pre-commit hooks
+        uses: pre-commit/action@v3.0.1
+
+  # Credentialed plan. Skipped for fork pull requests: OIDC tokens are not
+  # issued to them, and this makes that explicit rather than incidental.
+  plan:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: us-west-2
+
+      - name: Plan
+        working-directory: envs/prod
+        env:
+          TF_VAR_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+          # Slack is this project's primary alert channel and alert_email is
+          # optional (see modules/observability's precondition on
+          # aws_sns_topic.alerts). Without these two, a plan run where
+          # ALERT_EMAIL is unset -- the expected configuration -- fails that
+          # precondition even though apply, which sets both, succeeds. Both
+          # jobs must configure the same channel set so plan reflects what
+          # apply will actually do.
+          TF_VAR_slack_workspace_id: ${{ vars.SLACK_WORKSPACE_ID }}
+          TF_VAR_slack_channel_id: ${{ vars.SLACK_CHANNEL_ID }}
+        run: |
+          tofu init
+          tofu plan -no-color
