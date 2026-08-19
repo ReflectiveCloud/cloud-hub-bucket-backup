@@ -72,3 +72,68 @@ def test_empty_credential_value_is_rejected():
     blank = dict(FAKE_CREDS, aws_secret_access_key="")
     with pytest.raises(ValueError, match="aws_secret_access_key"):
         build_rclone_config(blank, region="us-west-2")
+
+
+def test_whitespace_only_credential_value_is_rejected():
+    """A value of only spaces passes a truthiness check but is exactly as
+    useless as an empty string, and would otherwise defer a confusing
+    failure to rclone."""
+    blank = dict(FAKE_CREDS, aws_secret_access_key="   ")
+    with pytest.raises(ValueError, match="aws_secret_access_key"):
+        build_rclone_config(blank, region="us-west-2")
+
+
+def test_newline_in_credential_value_is_rejected():
+    """A newline lets a credential value start a new line in the generated
+    INI body -- the first step toward injecting a second section."""
+    tampered = dict(FAKE_CREDS, aws_session_token="tok" + "e" * 20 + "\n" + "e" * 20)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(tampered, region="us-west-2")
+
+
+def test_carriage_return_in_credential_value_is_rejected():
+    tampered = dict(FAKE_CREDS, aws_session_token="tok" + "e" * 20 + "\r" + "e" * 20)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(tampered, region="us-west-2")
+
+
+def test_square_bracket_in_credential_value_is_rejected():
+    """A bracket lets a credential value open (or close) an INI section
+    header, which a newline alone could not do from mid-line."""
+    tampered = dict(FAKE_CREDS, aws_session_token="tok" + "e" * 20 + "[" + "e" * 20)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(tampered, region="us-west-2")
+
+
+def test_injection_attempt_cannot_produce_a_second_archive_section():
+    """Prove the actual attack is closed, not just that a lone character is
+    rejected. A corrupted or tampered session token that smuggles a second
+    ``[archive]`` header ahead of the real one is exactly the shape that
+    would let attacker-supplied static keys win over the real remote's
+    ``env_auth`` -- a lenient INI reader (the kind rclone itself uses)
+    merges same-named sections and keeps the first value seen for any key
+    the two share, while adopting whichever new keys either one introduces.
+    """
+    hijack_key = "ASIA" + "HIJACKEDKEYID999"
+    injected_token = "tok" + "e" * 20 + "\n[archive]\naccess_key_id = " + hijack_key
+
+    # First, demonstrate the mechanism in isolation: if this string ever
+    # reached a config body unchecked, a lenient parser would read the
+    # attacker's access_key_id into the "archive" section alongside the
+    # real section's env_auth, not a clean second section that some
+    # stricter reader might reject outright.
+    minimal_unvalidated_shape = (
+        f"[source]\nsession_token = {injected_token}\n\n"
+        "[archive]\nenv_auth = true\n"
+    )
+    lenient = configparser.ConfigParser(strict=False)
+    lenient.read_string(minimal_unvalidated_shape)
+    assert lenient["archive"]["access_key_id"] == hijack_key
+    assert lenient["archive"]["env_auth"] == "true"
+
+    # Now confirm build_rclone_config itself refuses this payload outright,
+    # so no rclone.conf body -- corrupted or otherwise -- is ever produced
+    # from it.
+    injected = dict(FAKE_CREDS, aws_session_token=injected_token)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(injected, region="us-west-2")
