@@ -18,15 +18,26 @@ terraform {
 # megabytes per run. The bulk 51 TB goes to the Gateway Endpoint, which the
 # route table prefers, and never touches the IGW.
 #
-# trivy AVD-AWS-0178 ("VPC does not have VPC Flow Logs enabled") is declined
-# here. This VPC hosts nothing to audit for anomalous traffic: no inbound
-# rule exists anywhere in it (see the security group below), the only
-# egress is a twice-a-year SSM control session of a few megabytes, and the
-# 51 TB bulk transfer goes over the S3 Gateway Endpoint's prefix list, never
-# through an ENI a flow log would see. Flow Logs would add a permanent
-# CloudWatch/S3 bill to observe a network that is idle almost all the time,
-# which is the same cost-vs-benefit call already made against interface
-# endpoints above.
+# trivy AVD-AWS-0178 ("VPC does not have VPC Flow Logs enabled") is
+# suppressed here for now, but NOT because Gateway Endpoint traffic is
+# exempt from flow logs -- it is not. A Gateway Endpoint has no ENI of its
+# own; traffic to it is still recorded on the runner instance's own ENI,
+# directed there by the endpoint's prefix-list route, and Flow Logs capture
+# ENI traffic regardless of which route entry sent it. Meaning: right now
+# this VPC has no audit trail at all for an instance that holds credentials
+# to 51 TB of production data, during exactly the window it holds them.
+# That is a real gap, not a reasoned exception, and this suppression should
+# not exist once it is closed.
+#
+# What is blocking closing it: Flow Logs delivered to CloudWatch Logs need
+# an IAM role for delivery, and this module is applied by ci_apply (via
+# envs/prod -> apply.yml), which per this plan's Architecture section holds
+# no IAM write action at all -- "bootstrap/ owns all IAM," so a role
+# declared here would fail apply with AccessDenied on iam:CreateRole. That
+# conflict is unresolved; see the Task 2 review fix report for the two
+# options raised (a bootstrap-owned delivery role passed in the way
+# cleanup_role_arn already is, vs. an S3 destination, which needs a bucket
+# policy grant instead of a role) and escalate rather than pick one here.
 #trivy:ignore:AVD-AWS-0178
 resource "aws_vpc" "this" {
   cidr_block           = var.vpc_cidr
@@ -84,16 +95,7 @@ resource "aws_vpc_endpoint" "s3" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-s3" })
 }
 
-# count = 1, deliberately, rather than leaving this resource singleton.
-# Without count/for_each, a bare reference to this resource in a test is a
-# single object, and length() of an object returns its *attribute* count
-# (3, matching this resource type's own schema: id, route_table_id,
-# vpc_endpoint_id) rather than an instance count. That silently breaks the
-# test's `length(aws_vpc_endpoint_route_table_association.s3) == 1`
-# assertion -- verified against OpenTofu 1.11.4. count = 1 makes the
-# reference a one-element list, so length() actually counts instances.
 resource "aws_vpc_endpoint_route_table_association" "s3" {
-  count           = 1
   vpc_endpoint_id = aws_vpc_endpoint.s3.id
   route_table_id  = aws_route_table.runner.id
 }

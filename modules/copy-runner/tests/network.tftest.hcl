@@ -14,6 +14,28 @@ variables {
 run "s3_gateway_endpoint_exists_and_is_routed" {
   command = plan
 
+  # Both aws_route_table.runner.id and aws_vpc_endpoint.s3.id are
+  # provider-assigned and therefore unknown at plan time -- and OpenTofu
+  # 1.11.4 never resolves an `unknown == unknown` comparison to a concrete
+  # true, even when both sides are literally the same expression (verified:
+  # `aws_route_table.runner.id == aws_route_table.runner.id` alone still
+  # errors "Unknown condition run"). Without overriding them to known
+  # literals here, the wiring assertions below could not be evaluated at
+  # all, for a correctly-wired config or a misdirected one alike.
+  override_resource {
+    target = aws_route_table.runner
+    values = {
+      id = "rtb-0000000000000aaaa"
+    }
+  }
+
+  override_resource {
+    target = aws_vpc_endpoint.s3
+    values = {
+      id = "vpce-0000000000000aaaa"
+    }
+  }
+
   assert {
     condition     = aws_vpc_endpoint.s3.vpc_endpoint_type == "Gateway"
     error_message = "the S3 endpoint must be a Gateway endpoint; an Interface endpoint bills per GB"
@@ -26,9 +48,23 @@ run "s3_gateway_endpoint_exists_and_is_routed" {
 
   # An endpoint that exists but is not associated with the subnet's route
   # table does nothing, and the traffic silently takes the default route.
+  #
+  # Asserted against the actual wiring (which route table, which endpoint),
+  # not against length(). Without count/for_each this resource reference is
+  # a singleton object, and length() of an object counts its *attributes*
+  # (3, matching this resource type's own schema), not instances -- it can
+  # never be made to fail this way. A hard-coded count = 1 would "fix" the
+  # symptom but make the assertion tautologically true on the resource's
+  # mere presence, so a route_table_id typo pointing at the wrong route
+  # table -- the actual $2,304-per-run failure mode -- would still pass.
   assert {
-    condition     = length(aws_vpc_endpoint_route_table_association.s3) == 1
-    error_message = "the endpoint must be associated with the subnet's route table"
+    condition     = aws_vpc_endpoint_route_table_association.s3.route_table_id == aws_route_table.runner.id
+    error_message = "the S3 endpoint must be associated with the route table the runner's subnet actually uses"
+  }
+
+  assert {
+    condition     = aws_vpc_endpoint_route_table_association.s3.vpc_endpoint_id == aws_vpc_endpoint.s3.id
+    error_message = "the association must target the S3 gateway endpoint"
   }
 }
 
