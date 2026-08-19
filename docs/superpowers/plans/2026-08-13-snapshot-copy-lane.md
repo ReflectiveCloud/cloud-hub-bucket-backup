@@ -1,0 +1,1681 @@
+# Snapshot Copy Lane Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build everything needed to copy ~51 TB from the 2i2c source buckets into the archive bucket by hand, correctly and resumably, so that a later plan can wrap it in verification and orchestration.
+
+**Architecture:** Two operational IAM roles in `bootstrap/` (admin-applied, because CI holds no IAM write action), a minimal VPC whose only purpose is to give an EC2 runner an S3 Gateway Endpoint, a launch template and SSM document for that runner, and a Python copy driver that generates an `rclone` config from a Secrets Manager value and streams source objects into a dated snapshot prefix.
+
+**Tech Stack:** OpenTofu 1.11.4, AWS provider `~> 5.90`, `tofu test` with a credential-skipping real provider, Python 3.13 + pytest 9.x, `rclone`, AWS Systems Manager.
+
+**Source spec:** [`../specs/2026-08-13-glacier-deep-archive-backup-design.md`](../specs/2026-08-13-glacier-deep-archive-backup-design.md)
+**Predecessor:** [`2026-08-13-archive-foundation.md`](2026-08-13-archive-foundation.md) — complete, 9 tasks, final review passed.
+
+**Scope boundary.** This plan delivers a copy you can run and re-run by hand. It does **not** build verification, the Object Lock retention pass, the cleanup gate, Step Functions orchestration, the remaining alarms, S3 Inventory, the EventBridge reminder, or the restore drill. Those are Plan 2b. Two roles this plan does not create — `cloud-hub-backup-batch-ops` and `cloud-hub-backup-states` — belong to 2b, where they are first used; creating them here would mean inventing permissions for callers that do not exist yet.
+
+## Global Constraints
+
+Every task's requirements implicitly include this section.
+
+- **This repository is PUBLIC.** No credential and no AWS account ID in any tracked file. `123456789012` is AWS's documentation placeholder and the only allowlisted 12-digit value.
+- **Nothing secret may enter OpenTofu state.** `aws_secretsmanager_secret_version` is a forbidden resource type, enforced by `tests/test_repo_safety.py`.
+- **Region:** `us-west-2`. **Archive bucket:** admin-created; CI can never create it.
+- **`bootstrap/` owns all IAM.** `ci_apply` holds no IAM write action whatsoever. Any role declared in a CI-applied module fails at apply time with `AccessDenied` on `iam:CreateRole`. New roles go in `bootstrap/`.
+- **Tests must pass with no AWS credentials.** Every `.tftest.hcl` declares a real `provider "aws"` with static dummy keys and `skip_credentials_validation`, `skip_requesting_account_id`, `skip_metadata_api_check` all `true`. **Never `mock_provider`** — it fakes data-source outputs, so a policy document's `json` returns a random string and every policy assertion fails.
+- **Policy documents derive ARNs from names, never resource attributes.** One unknown value renders the whole document unassertable at plan time.
+- **Assert on policy structure, not substrings.** Use `jsondecode()` and compare operator and value together.
+- **The binary is `tofu`, not `terraform`.** `terraform` is not installed.
+- **Never run a bare `tofu plan` or bare `tofu init` in `bootstrap/` or `envs/prod/`.** Both reach AWS on the target machine. Use `tofu init -backend=false` for validation.
+- **Never run `git checkout` on `docs/superpowers/plans/**` or anything under `.superpowers/`.** The controller edits those between dispatches and the edits may be uncommitted.
+- **Commit provider lock files.** `.terraform.lock.hcl` is tracked deliberately; the account-ID scanner skips it.
+- **`trivy` is installed** and `pre-commit run --all-files` must pass with no `SKIP=`.
+- **Snapshot prefix format:** `snapshots/<YYYY-MM>/<source-bucket>/<original-key>`. A retry **must reuse the same prefix** — objects already written incur Deep Archive's 180-day minimum whether kept or not, so retrying into a fresh prefix orphans them and bills ~6 months for nothing.
+
+---
+
+## File Structure
+
+| Path | Responsibility |
+| --- | --- |
+| `bootstrap/operational-roles.tf` | The runner and cleanup roles. Separate file from `main.tf`, which is already ~700 lines of CI-role policy. |
+| `bootstrap/tests/operational_roles.tftest.hcl` | Asserts the two roles' trust and permission boundaries |
+| `modules/copy-runner/network.tf` | VPC, public subnet, IGW, route table, **S3 Gateway Endpoint**, security group |
+| `modules/copy-runner/compute.tf` | Launch template, instance profile |
+| `modules/copy-runner/ssm.tf` | SSM document that runs the copy driver |
+| `modules/copy-runner/variables.tf`, `outputs.tf` | Module interface |
+| `modules/copy-runner/tests/network.tftest.hcl` | Asserts the Gateway Endpoint is routed, **no NAT gateway exists**, and the runner accepts no inbound traffic |
+| `modules/copy-runner/tests/compute.tftest.hcl` | Asserts IMDSv2 is required, the instance profile carries the runner role, and the SSM document targets the right bucket |
+| `scripts/rclone_config.py` | Builds an `rclone.conf` from the secret payload. Pure function, no I/O. |
+| `scripts/copy_driver.py` | Fetches the secret, writes the config, invokes `rclone`, reports |
+| `tests/test_rclone_config.py` | Config generation, including the two-remote shape |
+| `tests/test_copy_driver.py` | Argument construction, prefix discipline, resumability |
+| `docs/runbook-snapshot.md` | How a human performs a snapshot end to end |
+
+---
+
+## Task 1: Operational IAM roles
+
+**Files:**
+- Create: `bootstrap/operational-roles.tf`
+- Create: `bootstrap/tests/operational_roles.tftest.hcl`
+- Modify: `bootstrap/variables.tf` (add `source_credentials_secret_name`)
+- Modify: `bootstrap/outputs.tf` (add two role ARNs)
+- Modify: `bootstrap/main.tf` (TODO block: 3 of 5 done)
+
+**Interfaces:**
+- Consumes: `var.account_id`, `var.archive_bucket_name` from `bootstrap/variables.tf`.
+- Produces: outputs `runner_role_arn` and `cleanup_role_arn` (both `string`). Role names are exactly `cloud-hub-backup-runner` and `cloud-hub-backup-cleanup`. Task 5 and `envs/prod` consume the runner ARN; the archive bucket policy already names the cleanup ARN by construction.
+
+Why these two and not four: the cleanup role is the **only** principal the archive bucket policy permits to delete an object version, so until it exists nothing can be removed from the archive at all — including the probe object the foundation plan warns about. The runner role is what actually writes the snapshot. `batch-ops` and `states` have no caller until Plan 2b.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `bootstrap/tests/operational_roles.tftest.hcl`:
+
+```hcl
+# Real provider, deliberately not mock_provider: mock_provider fakes
+# data-source outputs, so a policy document's `json` comes back as a random
+# string and every assertion below fails.
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
+
+variables {
+  github_repository              = "ReflectiveCloud/cloud-hub-bucket-backup"
+  account_id                     = "123456789012"
+  archive_bucket_name            = "example-cloud-hub-archive"
+  source_credentials_secret_name = "cloud-hub-backup/source-credentials"
+}
+
+run "runner_can_write_snapshots_but_not_delete_them" {
+  command = plan
+
+  assert {
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.runner.json).Statement :
+      s.Sid
+    ]) == toset(["ReadSourceCredentials", "WriteSnapshotObjects", "ListArchiveBucket"])
+    error_message = "runner policy must contain exactly those three statements"
+  }
+
+  # The runner writes; only the cleanup role may delete. If the runner could
+  # delete, a bug in the copy driver could destroy a prior snapshot.
+  assert {
+    condition = !can(regex("s3:Delete", data.aws_iam_policy_document.runner.json))
+    error_message = "the runner must hold no delete permission of any kind"
+  }
+
+  # Scoped to the snapshot prefix, so the runner cannot write elsewhere in the
+  # bucket -- notably not over the manifest or a report a later plan adds.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.runner.json).Statement :
+      s.Resource if s.Sid == "WriteSnapshotObjects"
+    ][0] == "arn:aws:s3:::example-cloud-hub-archive/snapshots/*"
+    error_message = "runner writes must be confined to the snapshots/ prefix"
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.runner.json).Statement :
+      s.Resource if s.Sid == "ReadSourceCredentials"
+    ][0] == "arn:aws:secretsmanager:us-west-2:123456789012:secret:cloud-hub-backup/source-credentials-*"
+    error_message = "runner may read only this project's credential secret"
+  }
+}
+
+run "runner_is_assumable_only_by_ec2" {
+  command = plan
+
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.runner_assume.json).Statement :
+      s.Principal.Service
+    ][0] == "ec2.amazonaws.com"
+    error_message = "the runner role is an instance role and nothing else may assume it"
+  }
+}
+
+run "cleanup_can_delete_versions_and_nothing_else" {
+  command = plan
+
+  assert {
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.cleanup.json).Statement :
+      s.Action if s.Sid == "DeleteSnapshotVersions"
+    ][0]) == toset(["s3:DeleteObjectVersion", "s3:ListBucketVersions"])
+    error_message = "cleanup holds exactly the two actions it needs"
+  }
+
+  # s3:DeleteObject (without Version) only adds a delete marker, which in a
+  # versioned bucket reclaims nothing while continuing to bill.
+  assert {
+    condition = !can(regex("\"s3:DeleteObject\"", data.aws_iam_policy_document.cleanup.json))
+    error_message = "cleanup must delete versions, not create delete markers"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd bootstrap && tofu test
+```
+
+Expected: FAIL — `data.aws_iam_policy_document.runner` and friends do not exist, and `source_credentials_secret_name` is an undeclared variable.
+
+- [ ] **Step 3: Add the variable**
+
+Append to `bootstrap/variables.tf`:
+
+```hcl
+variable "source_credentials_secret_name" {
+  type        = string
+  description = <<-EOT
+    Name of the Secrets Manager secret holding the 2i2c read credentials. The
+    runner role is granted read on exactly this secret. Must match the value
+    created by the archive-bucket module, which is
+    cloud-hub-backup/source-credentials.
+  EOT
+  default     = "cloud-hub-backup/source-credentials"
+}
+```
+
+- [ ] **Step 4: Write the roles**
+
+Create `bootstrap/operational-roles.tf`:
+
+```hcl
+# Operational roles for the snapshot pipeline.
+#
+# These live in bootstrap rather than in the module that uses them because
+# ci_apply holds no IAM write action at all -- a deliberate decision that
+# closed a privilege-escalation path. A role declared in a CI-applied module
+# fails at apply time with AccessDenied on iam:CreateRole.
+#
+# ARNs are constructed from names rather than read from resources so the
+# policy documents render to fully-known JSON at plan time and stay testable.
+
+locals {
+  archive_arn        = "arn:aws:s3:::${var.archive_bucket_name}"
+  source_secret_arn  = "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:${var.source_credentials_secret_name}-*"
+  snapshot_objects   = "${local.archive_arn}/snapshots/*"
+}
+
+# --- runner: the EC2 instance that streams objects into the archive ---------
+
+data "aws_iam_policy_document" "runner_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "runner" {
+  # The 2i2c credentials. The runner reads them at run time; they are written
+  # out-of-band by an operator and never pass through OpenTofu.
+  statement {
+    sid       = "ReadSourceCredentials"
+    effect    = "Allow"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [local.source_secret_arn]
+  }
+
+  # Write-only, and confined to the snapshot prefix. Deliberately no delete of
+  # any kind: only the cleanup role may remove anything, so a bug in the copy
+  # driver cannot destroy a prior snapshot.
+  statement {
+    sid    = "WriteSnapshotObjects"
+    effect = "Allow"
+    actions = [
+      "s3:PutObject",
+      "s3:AbortMultipartUpload",
+      "s3:ListMultipartUploadParts",
+    ]
+    resources = [local.snapshot_objects]
+  }
+
+  # rclone lists the destination to decide what to skip on a resumed run.
+  statement {
+    sid    = "ListArchiveBucket"
+    effect = "Allow"
+    actions = [
+      "s3:ListBucket",
+      "s3:ListBucketMultipartUploads",
+    ]
+    resources = [local.archive_arn]
+  }
+}
+
+resource "aws_iam_role" "runner" {
+  name               = "cloud-hub-backup-runner"
+  description        = "EC2 instance role for the snapshot copy runner"
+  assume_role_policy = data.aws_iam_policy_document.runner_assume.json
+}
+
+resource "aws_iam_role_policy" "runner" {
+  name   = "snapshot-copy"
+  role   = aws_iam_role.runner.id
+  policy = data.aws_iam_policy_document.runner.json
+}
+
+# Lets Systems Manager manage the instance, so an operator can attach to a
+# running copy instead of watching an opaque 12-hour job.
+resource "aws_iam_role_policy_attachment" "runner_ssm" {
+  role       = aws_iam_role.runner.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# --- cleanup: the only principal the archive bucket policy lets delete ------
+
+data "aws_iam_policy_document" "cleanup_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${var.account_id}:root"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "cleanup" {
+  # DeleteObjectVersion, not DeleteObject. In a versioned bucket the latter
+  # only writes a delete marker, which reclaims nothing and keeps billing.
+  statement {
+    sid    = "DeleteSnapshotVersions"
+    effect = "Allow"
+    actions = [
+      "s3:DeleteObjectVersion",
+      "s3:ListBucketVersions",
+    ]
+    resources = [local.archive_arn, local.snapshot_objects]
+  }
+}
+
+resource "aws_iam_role" "cleanup" {
+  name               = "cloud-hub-backup-cleanup"
+  description        = "The only principal the archive bucket policy permits to delete object versions"
+  assume_role_policy = data.aws_iam_policy_document.cleanup_assume.json
+}
+
+resource "aws_iam_role_policy" "cleanup" {
+  name   = "delete-expired-snapshots"
+  role   = aws_iam_role.cleanup.id
+  policy = data.aws_iam_policy_document.cleanup.json
+}
+```
+
+- [ ] **Step 5: Add the outputs**
+
+Append to `bootstrap/outputs.tf`:
+
+```hcl
+output "runner_role_arn" {
+  value       = aws_iam_role.runner.arn
+  description = "Instance role for the copy runner. Passed to the copy-runner module."
+}
+
+output "cleanup_role_arn" {
+  value       = aws_iam_role.cleanup.arn
+  description = <<-EOT
+    The only principal the archive bucket policy permits to delete object
+    versions. envs/prod constructs this same ARN from the account ID rather
+    than reading it here, because the two roots do not share state.
+  EOT
+}
+```
+
+- [ ] **Step 6: Update the TODO block in `bootstrap/main.tf`**
+
+Find the block headed `The operational roles belong HERE, in bootstrap. 1 of 5 done, 4 TODO.` Change the count to `3 of 5 done, 2 TODO`, mark the runner and cleanup roles as implemented in `operational-roles.tf`, and leave `cloud-hub-backup-batch-ops` and `cloud-hub-backup-states` listed as pending with a note that they belong to the plan that first uses them.
+
+- [ ] **Step 7: Run the tests to verify they pass**
+
+```bash
+cd bootstrap && tofu init -backend=false && tofu test
+```
+
+Expected: the three new runs pass alongside the existing ones. Report the new total.
+
+- [ ] **Step 8: Prove the delete guard is not vacuous**
+
+```bash
+cd bootstrap && sed -i.bak 's/"s3:AbortMultipartUpload",/"s3:AbortMultipartUpload", "s3:DeleteObject",/' operational-roles.tf && tofu test; mv operational-roles.tf.bak operational-roles.tf
+```
+
+Expected: FAIL on `the runner must hold no delete permission of any kind`. Then restore and confirm green:
+
+```bash
+cd bootstrap && tofu test && git diff --stat bootstrap/operational-roles.tf
+```
+
+Expected: tests pass and `git diff` reports no change.
+
+- [ ] **Step 9: Commit**
+
+```bash
+tofu fmt -recursive && git add bootstrap/ && git commit -m "feat: add runner and cleanup operational roles
+
+Both live in bootstrap because ci_apply holds no IAM write action, so a
+role declared in a CI-applied module fails with AccessDenied.
+
+The runner writes only under snapshots/ and holds no delete permission of
+any kind, so a bug in the copy driver cannot destroy a prior snapshot. The
+cleanup role holds DeleteObjectVersion rather than DeleteObject, because in
+a versioned bucket the latter only writes a delete marker that reclaims
+nothing while continuing to bill.
+
+Until now the cleanup role did not exist, which meant the archive bucket
+policy permitted deletion by nobody at all."
+```
+
+---
+
+## Task 2: Runner network
+
+**Files:**
+- Create: `modules/copy-runner/network.tf`
+- Create: `modules/copy-runner/variables.tf`
+- Create: `modules/copy-runner/outputs.tf`
+- Create: `modules/copy-runner/tests/network.tftest.hcl`
+
+**Interfaces:**
+- Consumes: nothing from earlier tasks.
+- Produces: outputs `subnet_id` (`string`), `security_group_id` (`string`), `vpc_id` (`string`). Task 3 consumes all three.
+- Input variables: `name_prefix` (`string`, default `"cloud-hub-backup"`), `vpc_cidr` (`string`, default `"10.60.0.0/24"`), `aws_region` (`string`), `tags` (`map(string)`, default `{}`).
+
+**The Gateway Endpoint is the single most consequential resource in this plan.** Routing 51 TB through a NAT Gateway instead would cost roughly $2,304 per run in data processing charges. With the endpoint it is $0. The test asserts a NAT gateway does not exist, because "we didn't add one" is not a property anyone can see later.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/copy-runner/tests/network.tftest.hcl`:
+
+```hcl
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
+
+variables {
+  aws_region = "us-west-2"
+}
+
+run "s3_gateway_endpoint_exists_and_is_routed" {
+  command = plan
+
+  assert {
+    condition     = aws_vpc_endpoint.s3.vpc_endpoint_type == "Gateway"
+    error_message = "the S3 endpoint must be a Gateway endpoint; an Interface endpoint bills per GB"
+  }
+
+  assert {
+    condition     = aws_vpc_endpoint.s3.service_name == "com.amazonaws.us-west-2.s3"
+    error_message = "endpoint must target S3 in the runner's region"
+  }
+
+  # An endpoint that exists but is not associated with the subnet's route
+  # table does nothing, and the traffic silently takes the default route.
+  assert {
+    condition     = length(aws_vpc_endpoint_route_table_association.s3) == 1
+    error_message = "the endpoint must be associated with the subnet's route table"
+  }
+}
+
+run "no_nat_gateway_anywhere" {
+  command = plan
+
+  # 51 TB through a NAT Gateway is about $2,304 per run in processing charges.
+  # This assertion is the guard against someone adding one to "fix" networking.
+  assert {
+    condition     = length(aws_nat_gateway.this) == 0
+    error_message = "there must be no NAT gateway: 51 TB through one costs ~$2,304 per run"
+  }
+}
+
+run "security_group_has_no_inbound_rules" {
+  command = plan
+
+  # Asserted against the standalone rule resource, not the security group's
+  # inline `ingress` attribute: that attribute is a computed set and is
+  # unknown at plan time, so length() on it cannot be evaluated at all.
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.none) == 0
+    error_message = "the runner must accept no inbound traffic on any port"
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.https.to_port == 443
+    error_message = "outbound HTTPS is required for Systems Manager to reach the instance"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/copy-runner && tofu init && tofu test
+```
+
+Expected: FAIL — no configuration exists.
+
+- [ ] **Step 3: Write the variables**
+
+Create `modules/copy-runner/variables.tf`:
+
+```hcl
+variable "name_prefix" {
+  type        = string
+  description = "Prefix for every resource name in this module."
+  default     = "cloud-hub-backup"
+}
+
+variable "aws_region" {
+  type        = string
+  description = "Region the runner operates in. Must match the archive bucket's region."
+}
+
+variable "vpc_cidr" {
+  type        = string
+  description = <<-EOT
+    CIDR for the runner's VPC. A /24 is ample: this VPC holds at most a
+    handful of instances, and only while a snapshot is running.
+  EOT
+  default     = "10.60.0.0/24"
+}
+
+variable "tags" {
+  type        = map(string)
+  description = "Tags applied to every resource."
+  default     = {}
+}
+```
+
+- [ ] **Step 4: Write the network**
+
+Create `modules/copy-runner/network.tf`:
+
+```hcl
+terraform {
+  required_version = "~> 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+# A VPC whose entire purpose is to give the runner an S3 Gateway Endpoint.
+#
+# Public subnet with an internet gateway, deliberately, rather than a private
+# subnet. A private subnet with no NAT cannot reach Systems Manager, and the
+# fix -- interface endpoints for ssm, ssmmessages and ec2messages -- costs
+# about $21/month permanently against a ~$50/month storage bill, to run a job
+# twice a year. Only SSM control traffic crosses the internet gateway, a few
+# megabytes per run. The bulk 51 TB goes to the Gateway Endpoint, which the
+# route table prefers, and never touches the IGW.
+resource "aws_vpc" "this" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+}
+
+resource "aws_internet_gateway" "this" {
+  vpc_id = aws_vpc.this.id
+  tags   = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+}
+
+resource "aws_subnet" "runner" {
+  vpc_id                  = aws_vpc.this.id
+  cidr_block              = var.vpc_cidr
+  map_public_ip_on_launch = true
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+}
+
+resource "aws_route_table" "runner" {
+  vpc_id = aws_vpc.this.id
+  tags   = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+}
+
+resource "aws_route" "internet" {
+  route_table_id         = aws_route_table.runner.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.this.id
+}
+
+resource "aws_route_table_association" "runner" {
+  subnet_id      = aws_subnet.runner.id
+  route_table_id = aws_route_table.runner.id
+}
+
+# The resource that makes this project affordable. S3 traffic matches the
+# service's prefix list, which is more specific than 0.0.0.0/0, so it goes to
+# the endpoint rather than the internet gateway.
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.this.id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-s3" })
+}
+
+resource "aws_vpc_endpoint_route_table_association" "s3" {
+  vpc_endpoint_id = aws_vpc_endpoint.s3.id
+  route_table_id  = aws_route_table.runner.id
+}
+
+# Declared with count = 0 so its absence is testable, and so anyone adding one
+# has to delete this comment first. A NAT gateway here would route the whole
+# 51 TB through per-GB processing charges: roughly $2,304 per run, against $0
+# via the Gateway Endpoint above.
+resource "aws_nat_gateway" "this" {
+  count         = 0
+  allocation_id = ""
+  subnet_id     = aws_subnet.runner.id
+}
+
+resource "aws_security_group" "runner" {
+  name        = "${var.name_prefix}-runner"
+  description = "Outbound only. Nothing may reach the runner."
+  vpc_id      = aws_vpc.this.id
+
+  # Rules live in the standalone resources below rather than in inline blocks.
+  # An inline `ingress`/`egress` block becomes a computed set that is UNKNOWN
+  # at plan time, so `length(...) == 0` cannot be evaluated and the
+  # no-inbound property is untestable. Verified against OpenTofu 1.11.4.
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+}
+
+# Declared with count = 0 so "the runner accepts no inbound traffic" is an
+# asserted property rather than merely true today. The instance carries a
+# public IP purely so SSM control traffic can reach the service; nothing
+# should be able to reach the instance.
+resource "aws_vpc_security_group_ingress_rule" "none" {
+  count             = 0
+  security_group_id = aws_security_group.runner.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_egress_rule" "https" {
+  description       = "Outbound HTTPS for Systems Manager and S3"
+  security_group_id = aws_security_group.runner.id
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+}
+```
+
+- [ ] **Step 5: Write the outputs**
+
+Create `modules/copy-runner/outputs.tf`:
+
+```hcl
+output "vpc_id" {
+  value       = aws_vpc.this.id
+  description = "The runner VPC."
+}
+
+output "subnet_id" {
+  value       = aws_subnet.runner.id
+  description = "Subnet the runner launches into."
+}
+
+output "security_group_id" {
+  value       = aws_security_group.runner.id
+  description = "Outbound-only security group for the runner."
+}
+```
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+```bash
+cd modules/copy-runner && tofu init && tofu test
+```
+
+Expected: `Success! 3 passed, 0 failed.`
+
+- [ ] **Step 7: Prove the NAT guard fires**
+
+```bash
+cd modules/copy-runner && sed -i.bak 's/^  count         = 0$/  count         = 1/' network.tf && tofu test; mv network.tf.bak network.tf && tofu test
+```
+
+Expected: FAIL on `there must be no NAT gateway`, then back to 3 passed after restoration.
+
+- [ ] **Step 8: Commit**
+
+```bash
+tofu fmt -recursive && git add modules/copy-runner/ && git commit -m "feat: add runner network with an S3 Gateway Endpoint
+
+The Gateway Endpoint is the difference between \$0 and roughly \$2,304 per
+run: 51 TB through a NAT Gateway would be billed per GB of processing. A
+NAT gateway is declared with count = 0 so its absence is asserted by a
+test rather than merely being true today.
+
+Public subnet with an internet gateway rather than the private subnet the
+spec described. A private subnet with no NAT cannot reach Systems Manager,
+and interface endpoints for ssm/ssmmessages/ec2messages cost about
+\$21/month permanently to run a job twice a year. Only SSM control traffic
+crosses the IGW; S3 traffic matches the endpoint's prefix list, which is
+more specific than the default route."
+```
+
+---
+
+## Task 3: Runner compute
+
+**Files:**
+- Create: `modules/copy-runner/compute.tf`
+- Create: `modules/copy-runner/ssm.tf`
+- Modify: `modules/copy-runner/variables.tf` (add `runner_role_arn`, `instance_type`, `archive_bucket_name`, `source_credentials_secret_name`)
+- Modify: `modules/copy-runner/outputs.tf` (add `launch_template_id`, `ssm_document_name`)
+- Create: `modules/copy-runner/tests/compute.tftest.hcl`
+
+**Interfaces:**
+- Consumes: `subnet_id`, `security_group_id` from Task 2; `runner_role_arn` output from Task 1.
+- Produces: outputs `launch_template_id` (`string`) and `ssm_document_name` (`string`, value `"cloud-hub-backup-snapshot"`). Task 6's runbook invokes the document by that name.
+
+The instance type default is `c7gn.4xlarge`: 30 Gbps of network baseline on Graviton, roughly $0.86/hour on-demand. At ~10 Gbps sustained, 51 TB takes about 12 hours for about $10 of compute — comfortably inside a 12-hour credential window, with headroom.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `modules/copy-runner/tests/compute.tftest.hcl`:
+
+```hcl
+provider "aws" {
+  region                      = "us-west-2"
+  access_key                  = "testonly"
+  secret_key                  = "testonly"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
+
+variables {
+  aws_region                     = "us-west-2"
+  runner_role_arn                = "arn:aws:iam::123456789012:role/cloud-hub-backup-runner"
+  archive_bucket_name            = "example-cloud-hub-archive"
+  source_credentials_secret_name = "cloud-hub-backup/source-credentials"
+}
+
+# The AMI lookup is a genuine SSM GetParameter call, so without this override
+# every run in this file fails with UnrecognizedClientException — and worse,
+# actually reaches AWS. override_data is a sanctioned tofu test primitive and
+# is distinct from mock_provider: every other resource still plans through the
+# real provider, so the assertions below test real values.
+override_data {
+  target = data.aws_ssm_parameter.al2023_arm64
+  values = {
+    value = "ami-000000000000000ff"
+  }
+}
+
+run "instance_requires_imdsv2" {
+  command = plan
+
+  # IMDSv1 lets any SSRF in a process on the box read the instance role's
+  # credentials -- which here can write into the archive.
+  assert {
+    condition     = aws_launch_template.runner.metadata_options[0].http_tokens == "required"
+    error_message = "IMDSv2 must be required"
+  }
+
+  assert {
+    condition     = aws_launch_template.runner.metadata_options[0].http_put_response_hop_limit == 1
+    error_message = "hop limit 1 keeps container workloads from reaching the metadata service"
+  }
+}
+
+run "instance_uses_the_runner_role_and_has_a_public_ip" {
+  command = plan
+
+  assert {
+    condition     = aws_iam_instance_profile.runner.role == "cloud-hub-backup-runner"
+    error_message = "instance profile must carry the runner role"
+  }
+
+  # Public IP is deliberate: it is how SSM control traffic reaches the
+  # service without a NAT gateway. The security group has no inbound rules.
+  assert {
+    condition     = tostring(aws_launch_template.runner.network_interfaces[0].associate_public_ip_address) == "true"
+    error_message = "the runner needs a public IP for SSM, since there is no NAT"
+  }
+}
+
+run "ssm_document_targets_the_right_bucket_and_secret" {
+  command = plan
+
+  assert {
+    condition     = aws_ssm_document.snapshot.name == "cloud-hub-backup-snapshot"
+    error_message = "document name is referenced by the runbook and must not drift"
+  }
+
+  assert {
+    condition     = aws_ssm_document.snapshot.document_type == "Command"
+    error_message = "must be a Command document so it can be sent to a running instance"
+  }
+
+  assert {
+    condition     = can(regex("example-cloud-hub-archive", aws_ssm_document.snapshot.content))
+    error_message = "document must pass the archive bucket to the copy driver"
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+cd modules/copy-runner && tofu test
+```
+
+Expected: FAIL — the compute resources and the four new variables do not exist.
+
+- [ ] **Step 3: Add the variables**
+
+Append to `modules/copy-runner/variables.tf`:
+
+```hcl
+variable "runner_role_arn" {
+  type        = string
+  description = "ARN of the instance role created in bootstrap."
+}
+
+variable "archive_bucket_name" {
+  type        = string
+  description = "Destination bucket for snapshots."
+}
+
+variable "source_credentials_secret_name" {
+  type        = string
+  description = "Secrets Manager secret the runner reads the 2i2c credentials from."
+  default     = "cloud-hub-backup/source-credentials"
+}
+
+variable "instance_type" {
+  type        = string
+  description = <<-EOT
+    Runner instance type. The default gives 30 Gbps of network baseline for
+    about $0.86/hour: at ~10 Gbps sustained, 51 TB takes roughly 12 hours for
+    about $10 of compute, inside a 12-hour credential window.
+  EOT
+  default     = "c7gn.4xlarge"
+}
+```
+
+- [ ] **Step 4: Write the compute**
+
+Create `modules/copy-runner/compute.tf`:
+
+```hcl
+# Amazon Linux 2023 on arm64, to match the Graviton default instance type.
+data "aws_ssm_parameter" "al2023_arm64" {
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+resource "aws_iam_instance_profile" "runner" {
+  name = "${var.name_prefix}-runner"
+  role = reverse(split("/", var.runner_role_arn))[0]
+  tags = var.tags
+}
+
+resource "aws_launch_template" "runner" {
+  name          = "${var.name_prefix}-runner"
+  image_id      = data.aws_ssm_parameter.al2023_arm64.value
+  instance_type = var.instance_type
+
+  iam_instance_profile {
+    arn = aws_iam_instance_profile.runner.arn
+  }
+
+  network_interfaces {
+    # Public IP, no NAT. See network.tf for why.
+    associate_public_ip_address = true
+    security_groups             = [aws_security_group.runner.id]
+    subnet_id                   = aws_subnet.runner.id
+  }
+
+  metadata_options {
+    # IMDSv2 only. With IMDSv1, any SSRF in a process on this box could read
+    # the instance role's credentials, which can write into the archive.
+    http_tokens                 = "required"
+    http_endpoint               = "enabled"
+    http_put_response_hop_limit = 1
+  }
+
+  block_device_mappings {
+    device_name = "/dev/xvda"
+    ebs {
+      # rclone streams; it does not stage objects on disk. This only holds the
+      # OS, rclone, and the run log.
+      volume_size           = 20
+      volume_type           = "gp3"
+      encrypted             = true
+      delete_on_termination = true
+    }
+  }
+
+  user_data = base64encode(<<-EOT
+    #!/bin/bash
+    set -euo pipefail
+    dnf install -y rclone python3-pip
+    mkdir -p /opt/cloud-hub-backup
+  EOT
+  )
+
+  tag_specifications {
+    resource_type = "instance"
+    tags          = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  }
+
+  tags = var.tags
+}
+```
+
+Create `modules/copy-runner/ssm.tf`:
+
+```hcl
+# A Command document rather than an Automation document: the copy is a single
+# long-running shell invocation on one instance, and Command lets an operator
+# attach to it and read output while it runs.
+resource "aws_ssm_document" "snapshot" {
+  name            = "${var.name_prefix}-snapshot"
+  document_type   = "Command"
+  document_format = "YAML"
+
+  content = yamlencode({
+    schemaVersion = "2.2"
+    description   = "Run one snapshot copy into the archive bucket."
+    parameters = {
+      SnapshotMonth = {
+        type        = "String"
+        description = "Snapshot prefix month, YYYY-MM. Reuse the SAME value when resuming a failed run."
+        allowedPattern = "^[0-9]{4}-[0-9]{2}$"
+      }
+      SourceBucket = {
+        type        = "String"
+        description = "Source bucket to copy from."
+      }
+    }
+    mainSteps = [{
+      action = "aws:runShellScript"
+      name   = "runSnapshotCopy"
+      inputs = {
+        timeoutSeconds = "172800"
+        runCommand = [
+          "set -euo pipefail",
+          "python3 /opt/cloud-hub-backup/copy_driver.py \\",
+          "  --snapshot-month '{{ SnapshotMonth }}' \\",
+          "  --source-bucket '{{ SourceBucket }}' \\",
+          "  --archive-bucket '${var.archive_bucket_name}' \\",
+          "  --secret-name '${var.source_credentials_secret_name}' \\",
+          "  --region '${var.aws_region}'",
+        ]
+      }
+    }]
+  })
+
+  tags = var.tags
+}
+```
+
+- [ ] **Step 5: Add the outputs**
+
+Append to `modules/copy-runner/outputs.tf`:
+
+```hcl
+output "launch_template_id" {
+  value       = aws_launch_template.runner.id
+  description = "Launch template the operator starts the runner from."
+}
+
+output "ssm_document_name" {
+  value       = aws_ssm_document.snapshot.name
+  description = "SSM Command document that runs one snapshot copy."
+}
+```
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+```bash
+cd modules/copy-runner && tofu init && tofu test
+```
+
+Expected: `Success! 6 passed, 0 failed.` (3 from `network.tftest.hcl`, 3 from `compute.tftest.hcl`.)
+
+- [ ] **Step 7: Commit**
+
+```bash
+tofu fmt -recursive && git add modules/copy-runner/ && git commit -m "feat: add runner launch template and SSM command document
+
+IMDSv2 is required with a hop limit of 1: under IMDSv1 any SSRF on the box
+could read the instance role's credentials, which can write into the
+archive.
+
+The SSM document takes SnapshotMonth as a parameter and the runbook says to
+reuse the same value when resuming. Objects already written incur Deep
+Archive's 180-day minimum whether kept or not, so retrying into a fresh
+prefix orphans them and bills six months for nothing."
+```
+
+---
+
+## Task 4: rclone config generation
+
+**Files:**
+- Create: `scripts/rclone_config.py`
+- Create: `tests/test_rclone_config.py`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: `build_rclone_config(source_creds: dict, region: str) -> str`, returning a complete `rclone.conf` body. `source_creds` has keys `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`. Task 5 imports this function.
+
+Two remotes, always. A server-side copy would need one principal holding read on the source *and* write on the destination; the source infrastructure grants bucket access purely by bucket policy and the role behind 2i2c's credentials carries no S3 identity policy, so cross-account writes cannot be authorised. That is settled from the source Terraform, not inferred.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_rclone_config.py`:
+
+```python
+"""The rclone config is the only place the 2i2c credentials are written to
+disk, so its shape is worth pinning down precisely."""
+import configparser
+
+import pytest
+
+from scripts.rclone_config import build_rclone_config
+
+FAKE_CREDS = {
+    "aws_access_key_id": "ASIA" + "EXAMPLEKEYID1234",
+    "aws_secret_access_key": "s3cr3t" + "0" * 34,
+    "aws_session_token": "tok" + "e" * 200,
+}
+
+
+def parsed(**kwargs):
+    cfg = configparser.ConfigParser()
+    cfg.read_string(build_rclone_config(FAKE_CREDS, region="us-west-2", **kwargs))
+    return cfg
+
+
+def test_produces_exactly_two_remotes():
+    cfg = parsed()
+    assert sorted(cfg.sections()) == ["archive", "source"]
+
+
+def test_source_remote_uses_the_supplied_static_credentials():
+    src = parsed()["source"]
+    assert src["type"] == "s3"
+    assert src["provider"] == "AWS"
+    assert src["access_key_id"] == FAKE_CREDS["aws_access_key_id"]
+    assert src["secret_access_key"] == FAKE_CREDS["aws_secret_access_key"]
+    assert src["session_token"] == FAKE_CREDS["aws_session_token"]
+
+
+def test_archive_remote_uses_the_instance_role_not_static_keys():
+    """The destination is written with the runner's own instance role. If it
+    carried static keys we would have put a second credential on disk."""
+    dst = parsed()["archive"]
+    assert dst["env_auth"] == "true"
+    assert "access_key_id" not in dst
+    assert "secret_access_key" not in dst
+    assert "session_token" not in dst
+
+
+def test_archive_remote_writes_deep_archive():
+    assert parsed()["archive"]["storage_class"] == "DEEP_ARCHIVE"
+
+
+def test_source_remote_never_declares_a_storage_class():
+    """A storage class on the read side would be meaningless and, if rclone
+    ever honoured it, wrong."""
+    assert "storage_class" not in parsed()["source"]
+
+
+def test_region_is_applied_to_both_remotes():
+    cfg = parsed()
+    assert cfg["source"]["region"] == "us-west-2"
+    assert cfg["archive"]["region"] == "us-west-2"
+
+
+def test_missing_session_token_is_rejected():
+    """2i2c issues temporary credentials. A payload without a session token is
+    almost certainly a truncated paste, and would fail with an opaque 403
+    hours into a run."""
+    incomplete = {k: v for k, v in FAKE_CREDS.items() if k != "aws_session_token"}
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(incomplete, region="us-west-2")
+
+
+def test_empty_credential_value_is_rejected():
+    blank = dict(FAKE_CREDS, aws_secret_access_key="")
+    with pytest.raises(ValueError, match="aws_secret_access_key"):
+        build_rclone_config(blank, region="us-west-2")
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+python3 -m pytest tests/test_rclone_config.py -v
+```
+
+Expected: FAIL — `ModuleNotFoundError: No module named 'scripts'`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `scripts/__init__.py` as an empty file, then `scripts/rclone_config.py`:
+
+```python
+"""Build the rclone configuration for one snapshot copy.
+
+Two remotes, always. A server-side copy would need a single principal holding
+read on the source and write on the destination. The source infrastructure
+grants bucket access purely through bucket policies, and the role behind
+2i2c's credentials carries no attached S3 identity policy, so a cross-account
+write cannot be authorised no matter what the destination bucket policy says.
+The bytes therefore stream through the runner.
+"""
+
+REQUIRED_KEYS = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+)
+
+
+def build_rclone_config(source_creds, region):
+    """Return a complete rclone.conf body as a string.
+
+    source_creds must carry all three keys. 2i2c issues temporary credentials,
+    so a payload without a session token is almost certainly a truncated
+    paste — failing here beats failing with an opaque 403 hours into a run.
+    """
+    for key in REQUIRED_KEYS:
+        if not source_creds.get(key):
+            raise ValueError(
+                f"source credentials are missing or empty for {key!r}; "
+                "all three of "
+                + ", ".join(REQUIRED_KEYS)
+                + " are required because 2i2c issues temporary credentials"
+            )
+
+    return f"""[source]
+type = s3
+provider = AWS
+region = {region}
+access_key_id = {source_creds['aws_access_key_id']}
+secret_access_key = {source_creds['aws_secret_access_key']}
+session_token = {source_creds['aws_session_token']}
+
+[archive]
+type = s3
+provider = AWS
+region = {region}
+env_auth = true
+storage_class = DEEP_ARCHIVE
+"""
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+```bash
+python3 -m pytest tests/test_rclone_config.py -v
+```
+
+Expected: 8 passed.
+
+- [ ] **Step 5: Confirm the repo safety suite still passes**
+
+```bash
+python3 -m pytest tests/ -v
+```
+
+Expected: all green. The fake credentials in the test are assembled from fragments so no string matching the secret detector's own patterns is committed — the same convention `test_repo_safety.py` uses for its own fixtures.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add scripts/ tests/test_rclone_config.py && git commit -m "feat: add rclone config generation
+
+Two remotes, always: the source read uses 2i2c's temporary credentials and
+the archive write uses the runner's own instance role, so only one
+credential is ever written to disk.
+
+A payload missing any of the three credential fields is rejected up front.
+2i2c issues temporary credentials, so a missing session token is almost
+certainly a truncated paste, and the alternative is an opaque 403 several
+hours into a 12-hour copy."
+```
+
+---
+
+## Task 5: Copy driver
+
+**Files:**
+- Create: `scripts/copy_driver.py`
+- Create: `tests/test_copy_driver.py`
+
+**Interfaces:**
+- Consumes: `build_rclone_config` from Task 4.
+- Produces: `rclone_argv(source_bucket, archive_bucket, snapshot_month, config_path, transfers=32, checkers=16) -> list[str]` and `snapshot_destination(archive_bucket, snapshot_month, source_bucket) -> str`. Plan 2b's verification step reuses `snapshot_destination` to know where to look.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_copy_driver.py`:
+
+```python
+"""The copy driver's argument construction is where prefix discipline and
+resumability actually live, so it is tested directly rather than through a
+subprocess."""
+import pytest
+
+from scripts.copy_driver import rclone_argv, snapshot_destination
+
+
+def test_destination_is_month_then_source_bucket():
+    dest = snapshot_destination("arch", "2026-08", "reflective-persistent-prod")
+    assert dest == "archive:arch/snapshots/2026-08/reflective-persistent-prod"
+
+
+def test_two_source_buckets_land_under_one_snapshot_month():
+    """A snapshot is both buckets as of one date, so it is a coherent point in
+    time. They must share the month directory."""
+    a = snapshot_destination("arch", "2026-08", "reflective-persistent-prod")
+    b = snapshot_destination("arch", "2026-08", "reflective-persistent-prod-large")
+    assert a.rsplit("/", 1)[0] == b.rsplit("/", 1)[0]
+
+
+def test_argv_copies_from_source_remote_to_archive_remote():
+    argv = rclone_argv("src-bucket", "arch", "2026-08", "/tmp/rclone.conf")
+    assert argv[0] == "rclone"
+    assert argv[1] == "copy"
+    assert "source:src-bucket" in argv
+    assert "archive:arch/snapshots/2026-08/src-bucket" in argv
+
+
+def test_argv_uses_size_only_comparison():
+    """Checksums cannot be computed against Deep Archive objects without
+    restoring them first, so size is the only usable comparison."""
+    assert "--size-only" in rclone_argv("s", "a", "2026-08", "/tmp/c")
+
+
+def test_argv_sets_deep_archive_storage_class():
+    argv = rclone_argv("s", "a", "2026-08", "/tmp/c")
+    assert "--s3-storage-class" in argv
+    assert argv[argv.index("--s3-storage-class") + 1] == "DEEP_ARCHIVE"
+
+
+def test_argv_never_deletes_at_the_destination():
+    """`rclone copy` never deletes; `rclone sync` does. Using sync here could
+    remove a prior snapshot. Guard against anyone 'improving' it."""
+    argv = rclone_argv("s", "a", "2026-08", "/tmp/c")
+    assert "sync" not in argv
+    assert not any(a.startswith("--delete") for a in argv)
+
+
+def test_argv_points_rclone_at_the_generated_config():
+    argv = rclone_argv("s", "a", "2026-08", "/tmp/mine.conf")
+    assert argv[argv.index("--config") + 1] == "/tmp/mine.conf"
+
+
+def test_transfers_and_checkers_are_tunable():
+    argv = rclone_argv("s", "a", "2026-08", "/tmp/c", transfers=8, checkers=4)
+    assert argv[argv.index("--transfers") + 1] == "8"
+    assert argv[argv.index("--checkers") + 1] == "4"
+
+
+@pytest.mark.parametrize("bad", ["2026-8", "202608", "2026-08-01", "", "august"])
+def test_malformed_snapshot_month_is_rejected(bad):
+    """A malformed month would silently create a new prefix, orphaning every
+    object already written under the correct one and billing six months of
+    Deep Archive minimum for nothing."""
+    with pytest.raises(ValueError, match="YYYY-MM"):
+        snapshot_destination("arch", bad, "src")
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+```bash
+python3 -m pytest tests/test_copy_driver.py -v
+```
+
+Expected: FAIL — `cannot import name 'rclone_argv'`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `scripts/copy_driver.py`:
+
+```python
+"""Run one snapshot copy from a source bucket into the archive.
+
+Resumability is the whole design. 2i2c issues temporary credentials with a
+12-hour ceiling, and 51 TB may not fit in one window. `rclone copy` with
+--size-only lists the destination and skips what is already there, so a run
+that dies on credential expiry can be restarted with fresh credentials and
+picks up where it stopped.
+
+The one rule that matters: a resumed run MUST reuse the same snapshot month.
+Objects already written incur Deep Archive's 180-day minimum whether they are
+kept or not, so retrying into a fresh prefix orphans them and bills roughly
+six months for nothing.
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from scripts.rclone_config import build_rclone_config
+
+SNAPSHOT_MONTH = re.compile(r"^\d{4}-\d{2}$")
+
+
+def snapshot_destination(archive_bucket, snapshot_month, source_bucket):
+    """Return the rclone destination path for one source bucket."""
+    if not SNAPSHOT_MONTH.match(snapshot_month or ""):
+        raise ValueError(
+            f"snapshot month {snapshot_month!r} is not YYYY-MM. A malformed "
+            "month creates a new prefix, which orphans everything already "
+            "written and bills 180 days of Deep Archive minimum for nothing."
+        )
+    return f"archive:{archive_bucket}/snapshots/{snapshot_month}/{source_bucket}"
+
+
+def rclone_argv(
+    source_bucket,
+    archive_bucket,
+    snapshot_month,
+    config_path,
+    transfers=32,
+    checkers=16,
+):
+    """Build the rclone command line.
+
+    `copy`, never `sync`: sync deletes at the destination to make it match the
+    source, which here could remove a prior snapshot.
+    """
+    return [
+        "rclone",
+        "copy",
+        f"source:{source_bucket}",
+        snapshot_destination(archive_bucket, snapshot_month, source_bucket),
+        "--config",
+        str(config_path),
+        # Checksums cannot be computed against Deep Archive objects without
+        # restoring them first, so size is the only usable comparison.
+        "--size-only",
+        "--s3-storage-class",
+        "DEEP_ARCHIVE",
+        "--transfers",
+        str(transfers),
+        "--checkers",
+        str(checkers),
+        "--stats",
+        "1m",
+        "--stats-log-level",
+        "NOTICE",
+    ]
+
+
+def fetch_source_credentials(secret_name, region):
+    """Read the 2i2c credentials the operator wrote out-of-band."""
+    import boto3
+
+    client = boto3.client("secretsmanager", region_name=region)
+    payload = client.get_secret_value(SecretId=secret_name)["SecretString"]
+    return json.loads(payload)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot-month", required=True)
+    parser.add_argument("--source-bucket", required=True)
+    parser.add_argument("--archive-bucket", required=True)
+    parser.add_argument("--secret-name", required=True)
+    parser.add_argument("--region", required=True)
+    parser.add_argument("--transfers", type=int, default=32)
+    parser.add_argument("--checkers", type=int, default=16)
+    args = parser.parse_args(argv)
+
+    # Validate before touching AWS, so a typo fails in a second rather than
+    # after a credential fetch.
+    destination = snapshot_destination(
+        args.archive_bucket, args.snapshot_month, args.source_bucket
+    )
+
+    creds = fetch_source_credentials(args.secret_name, args.region)
+    config = build_rclone_config(creds, region=args.region)
+
+    # 0600 in a temp dir: the only place these credentials touch disk.
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = Path(tmp) / "rclone.conf"
+        config_path.write_text(config)
+        config_path.chmod(0o600)
+
+        cmd = rclone_argv(
+            args.source_bucket,
+            args.archive_bucket,
+            args.snapshot_month,
+            config_path,
+            transfers=args.transfers,
+            checkers=args.checkers,
+        )
+        print(f"copying into {destination}", flush=True)
+        result = subprocess.run(cmd, check=False)
+
+    if result.returncode != 0:
+        print(
+            f"rclone exited {result.returncode}. Re-run with the SAME "
+            f"--snapshot-month {args.snapshot_month} to resume; completed "
+            "objects are skipped by --size-only.",
+            file=sys.stderr,
+        )
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+```bash
+python3 -m pytest tests/test_copy_driver.py -v
+```
+
+Expected: 13 passed (9 named tests, one of them parametrised five ways).
+
+- [ ] **Step 5: Confirm the whole suite is green**
+
+```bash
+python3 -m pytest tests/ -v
+```
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add scripts/copy_driver.py tests/test_copy_driver.py && git commit -m "feat: add the snapshot copy driver
+
+rclone copy, never sync: sync deletes at the destination to make it match
+the source, which here could remove a prior snapshot. A test asserts no
+--delete flag can creep in.
+
+--size-only because checksums cannot be computed against Deep Archive
+objects without restoring them first.
+
+A malformed snapshot month is rejected before any AWS call. A bad month
+would silently create a new prefix, orphaning everything already written
+and billing 180 days of Deep Archive minimum for nothing."
+```
+
+---
+
+## Task 6: Wire the module and write the runbook
+
+**Files:**
+- Modify: `envs/prod/main.tf` (add the `copy_runner` module block)
+- Modify: `envs/prod/variables.tf` (add `runner_instance_type`)
+- Modify: `envs/prod/outputs.tf` (add runner outputs)
+- Create: `docs/runbook-snapshot.md`
+
+**Interfaces:**
+- Consumes: every output from Tasks 1–3.
+- Produces: `envs/prod` outputs `runner_launch_template_id` and `runner_ssm_document_name`, which the runbook references.
+
+- [ ] **Step 1: Wire the module**
+
+Add to `envs/prod/main.tf`, after the existing `observability` module block:
+
+```hcl
+locals {
+  runner_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-runner"
+}
+
+module "copy_runner" {
+  source = "../../modules/copy-runner"
+
+  aws_region                     = var.aws_region
+  runner_role_arn                = local.runner_role_arn
+  archive_bucket_name            = var.archive_bucket_name
+  source_credentials_secret_name = module.archive_bucket.source_credentials_secret_name
+  instance_type                  = var.runner_instance_type
+}
+```
+
+The role ARN is constructed rather than read, for the same reason `cleanup_role_arn` already is: `bootstrap/` and `envs/prod` do not share state, and an IAM ARN does not need the principal to exist at plan time.
+
+- [ ] **Step 2: Add the variable and outputs**
+
+Append to `envs/prod/variables.tf`:
+
+```hcl
+variable "runner_instance_type" {
+  type        = string
+  description = "Copy runner instance type. The default sustains ~30 Gbps for about $0.86/hour."
+  default     = "c7gn.4xlarge"
+}
+```
+
+Append to `envs/prod/outputs.tf`:
+
+```hcl
+output "runner_launch_template_id" {
+  value       = module.copy_runner.launch_template_id
+  description = "Launch template the operator starts the copy runner from."
+}
+
+output "runner_ssm_document_name" {
+  value       = module.copy_runner.ssm_document_name
+  description = "SSM document that runs one snapshot copy."
+}
+```
+
+- [ ] **Step 3: Validate**
+
+```bash
+tofu fmt -recursive -check && cd envs/prod && tofu init -backend=false && tofu validate
+```
+
+Expected: `Success! The configuration is valid.`
+
+- [ ] **Step 4: Write the runbook**
+
+Create `docs/runbook-snapshot.md`:
+
+````markdown
+# Runbook: taking a snapshot
+
+A snapshot copies both source buckets into the archive under one dated
+prefix. It is started by a person, because 2i2c issues temporary credentials
+that no scheduled job can hold.
+
+Budget half a day of elapsed time and about $10 of compute. Nothing here is
+irreversible except the eventual Object Lock retention, which a later plan
+applies only after verification.
+
+## Before you start
+
+1. **Get fresh credentials from 2i2c.** Ask for all three parts — access key
+   id, secret access key, **and session token**. Temporary credentials are
+   useless without the token, and it is the part people forget to paste. Ask
+   how long the session lasts; the source infrastructure sets a 12-hour
+   ceiling, but the issuer may grant less.
+
+2. **Write them into Secrets Manager.** They never pass through OpenTofu, so
+   this is out-of-band and deliberate:
+
+   ```bash
+   aws secretsmanager put-secret-value \
+     --secret-id cloud-hub-backup/source-credentials \
+     --region us-west-2 \
+     --secret-string '{"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}'
+   ```
+
+3. **Choose the snapshot month** in `YYYY-MM` form, for example `2026-08`.
+   **Write it down.** If this run fails and you resume, you must use the same
+   value — see Resuming below.
+
+## Running it
+
+Start a runner from the launch template:
+
+```bash
+aws ec2 run-instances \
+  --launch-template "LaunchTemplateId=$(cd envs/prod && tofu output -raw runner_launch_template_id)" \
+  --region us-west-2
+```
+
+Wait for it to register with Systems Manager, then send the copy for each
+source bucket. Run them one at a time unless you have deliberately sized the
+instance for both:
+
+```bash
+aws ssm send-command \
+  --document-name "$(cd envs/prod && tofu output -raw runner_ssm_document_name)" \
+  --instance-ids "<instance-id>" \
+  --region us-west-2 \
+  --parameters 'SnapshotMonth=2026-08,SourceBucket=reflective-persistent-prod'
+```
+
+Watch progress. rclone logs statistics every minute:
+
+```bash
+aws ssm get-command-invocation \
+  --command-id "<command-id>" \
+  --instance-id "<instance-id>" \
+  --region us-west-2 \
+  --query StandardOutputContent --output text
+```
+
+## Resuming after a failure
+
+The most likely failure is credential expiry partway through. To resume:
+
+1. Get fresh credentials and repeat the `put-secret-value` above.
+2. Re-send the command **with the same `SnapshotMonth`**.
+
+`rclone copy --size-only` lists the destination and skips objects already
+there, so a resumed run continues rather than restarting.
+
+> **Never resume into a different month.** Objects already written incur Deep
+> Archive's 180-day minimum charge whether you keep them or not. A new prefix
+> orphans everything copied so far and bills roughly six months of storage for
+> data you will not use.
+
+## When it finishes
+
+Terminate the runner — it costs about $0.86/hour and has nothing left to do:
+
+```bash
+aws ec2 terminate-instances --instance-ids "<instance-id>" --region us-west-2
+```
+
+Verification, Object Lock retention, and cleanup of the previous snapshot are
+**not** part of this runbook. Until the plan that adds them lands, the objects
+you just wrote are unverified and unlocked. Do not delete a previous snapshot
+by hand on the strength of this run alone.
+````
+
+- [ ] **Step 5: Full verification**
+
+```bash
+python3 -m pytest tests/ -v
+```
+
+then each module:
+
+```bash
+for m in bootstrap modules/log-bucket modules/archive-bucket modules/observability modules/copy-runner; do
+  echo "== $m"; (cd "$m" && tofu init -backend=false >/dev/null && tofu test)
+done
+```
+
+then:
+
+```bash
+pre-commit run --all-files
+```
+
+Expected: everything green, no `SKIP=` needed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add envs/prod/ docs/runbook-snapshot.md && git commit -m "feat: wire the copy runner and add the snapshot runbook
+
+The runbook is written for someone who has not read the design. It leads
+with getting all three credential parts from 2i2c, because a missing
+session token is the most likely first failure, and it repeats the
+same-month rule at the point of resuming rather than only in the design
+doc.
+
+It also says plainly what this plan does not yet do: the objects are
+unverified and unlocked until the next plan lands, so a previous snapshot
+must not be deleted on the strength of a copy alone."
+```
+
+---
+
+## Self-Review
+
+**Spec coverage.** Against the spec's sections:
+
+| Spec section | Covered by |
+| --- | --- |
+| §5.1 snapshot layout | Task 5, `snapshot_destination` |
+| §5.2 retry rule (same prefix) | Task 5 validation + Task 6 runbook |
+| §6 copy lane, two remotes | Tasks 4 and 5 |
+| §6 S3 Gateway Endpoint | Task 2, with a NAT guard test |
+| §6.2 flags (`--size-only`, `DEEP_ARCHIVE`) | Task 5 |
+| §5.3 cleanup gate | **Plan 2b** |
+| §7 verification | **Plan 2b** |
+| §9 remaining alarms, S3 Inventory | **Plan 2b** |
+| §10 orchestration | **Plan 2b** |
+| §13 object count measurement | **Plan 2b** Preflight |
+
+Every gap is named in the scope boundary. The cleanup **role** is created here even though the cleanup **gate** is 2b's, because until that role exists the archive bucket policy permits deletion by nobody at all.
+
+**Placeholder scan.** No `TBD`, `TODO`, "add error handling", or "similar to Task N". Two steps deliberately provoke a guard into failing and restore afterwards: Task 1 Step 8 adds `s3:DeleteObject` to the runner, and Task 2 Step 7 flips the NAT gateway count.
+
+**Type consistency.** `build_rclone_config(source_creds, region)` is defined in Task 4 and imported under that name in Task 5. `snapshot_destination(archive_bucket, snapshot_month, source_bucket)` and `rclone_argv(...)` are defined in Task 5 and named identically in its tests. Role names `cloud-hub-backup-runner` and `cloud-hub-backup-cleanup` are identical in Task 1's resources, Task 1's outputs, Task 3's test fixture, and Task 6's constructed ARN. The SSM document name `cloud-hub-backup-snapshot` is `"${var.name_prefix}-snapshot"` with `name_prefix` defaulting to `cloud-hub-backup`, matching Task 3's assertion and Task 6's runbook.
+
+**Constructs verified empirically before handover**, against OpenTofu 1.11.4:
+
+| Assumption | Result |
+| --- | --- |
+| `length(aws_security_group.x.ingress) == 0` asserts "no inbound" | **Refuted.** The inline `ingress` attribute is a computed set, unknown at plan time — "Condition expression could not be evaluated". Plan corrected to standalone `aws_vpc_security_group_ingress_rule` with `count = 0`. |
+| `count = 0` on `aws_nat_gateway` validates and its absence is assertable | Confirmed |
+| `aws_launch_template.metadata_options[0].http_tokens` is readable at plan time | Confirmed |
+| `associate_public_ip_address` compares as a string | Confirmed, wrapped in `tostring()` for safety |
+| Standalone egress rule attributes are readable at plan time | Confirmed |
+| The `aws_ssm_parameter` AMI lookup works in a credential-free test | **Refuted.** It is a real `GetParameter` call and fails with `UnrecognizedClientException`, having actually contacted AWS. Task 3's test now carries an `override_data` block. |
+| `override_data` keeps the suite credential-free while the rest plans for real | Confirmed with an empty `HOME` and no `AWS_*` variables |
+| `aws_iam_instance_profile.role` derived by splitting an ARN is readable at plan time | Confirmed |
+| `aws_ssm_document.content` built by `yamlencode` is regex-assertable at plan time | Confirmed |
+
+**Two risks worth stating plainly.**
+
+First, `aws_iam_instance_profile.runner.role` is derived by splitting `var.runner_role_arn`. I verified the derivation resolves correctly at plan time, and Task 3's test asserts it — but it remains fragile to an ARN carrying a path, which `reverse(split("/", ...))[0]` would silently mishandle by returning the role name while discarding the path. This project's roles have no paths, so it is correct today; a reviewer should decide whether to accept that or take the role *name* as a separate variable instead of parsing it out of an ARN.
+
+Second, none of this is exercised against real AWS. Every test asserts configuration shape; the first real run is the first time the Gateway Endpoint routing, the SSM document, and the runner's permissions are tested together. Treat the first snapshot as the verification pass, run it against the smaller source bucket first, and watch for `AccessDenied` — the same lesson the foundation plan recorded when two Deny statements passed every structural test and still blocked legitimate calls.
