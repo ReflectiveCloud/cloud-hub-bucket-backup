@@ -8,6 +8,44 @@ terraform {
   }
 }
 
+locals {
+  # THIS TAG IS LOAD-BEARING FOR THE APPLY. IT IS NOT DECORATION.
+  #
+  # ci_apply -- the role that applies this module through envs/prod -- has no
+  # way to scope its EC2 permissions by name, because EC2 assigns IDs at create
+  # time. Its grants are therefore conditioned on the Project tag:
+  # aws:RequestTag/Project on creates, ec2:ResourceTag/Project on mutations
+  # (see bootstrap/main.tf). A taggable resource in this module that does NOT
+  # carry Project = "cloud-hub-backup" cannot be created by CI at all -- the
+  # apply stops with AccessDenied on the create call itself.
+  #
+  # So: every taggable resource in this module merges local.tags. That includes
+  # the launch template and the SSM document Task 5 adds. A new resource here
+  # without it plans clean and fails the apply.
+  #
+  # MUST MATCH bootstrap/main.tf's local.project_tag exactly. The two roots do
+  # not share state, so nothing checks the agreement except the tests on both
+  # sides.
+  #
+  # WHY IT IS MERGED AFTER var.tags rather than left to the caller: envs/prod's
+  # provider declares default_tags { Project = "cloud-hub-bucket-backup" } --
+  # the REPO name, one word longer than the value ci_apply's condition tests
+  # for. default_tags flow into the same TagSpecification that aws:RequestTag
+  # reads, so inheriting it would deny every create in this module. A
+  # resource-level tag wins over default_tags on a key collision, which is what
+  # pinning it here relies on.
+  project_tag = "cloud-hub-backup"
+
+  tags = merge(var.tags, { Project = local.project_tag })
+
+  # MUST MATCH bootstrap/operational-roles.tf's local.flow_log_group_name. The
+  # delivery role's policy is scoped to this group's log streams and ci_apply's
+  # logs grant is scoped to this group, both by literal name. Rename it in one
+  # place only and the flow log is created but delivers nothing -- reported in
+  # the flow log's own LogDeliveryStatus, never as an apply error.
+  flow_log_group_name = "/aws/vpc/flow-logs/${var.name_prefix}-runner"
+}
+
 # A VPC whose entire purpose is to give the runner an S3 Gateway Endpoint.
 #
 # Public subnet with an internet gateway, deliberately, rather than a private
@@ -17,39 +55,17 @@ terraform {
 # twice a year. Only SSM control traffic crosses the internet gateway, a few
 # megabytes per run. The bulk 51 TB goes to the Gateway Endpoint, which the
 # route table prefers, and never touches the IGW.
-#
-# trivy AVD-AWS-0178 ("VPC does not have VPC Flow Logs enabled") is
-# suppressed here for now, but NOT because Gateway Endpoint traffic is
-# exempt from flow logs -- it is not. A Gateway Endpoint has no ENI of its
-# own; traffic to it is still recorded on the runner instance's own ENI,
-# directed there by the endpoint's prefix-list route, and Flow Logs capture
-# ENI traffic regardless of which route entry sent it. Meaning: right now
-# this VPC has no audit trail at all for an instance that holds credentials
-# to 51 TB of production data, during exactly the window it holds them.
-# That is a real gap, not a reasoned exception, and this suppression should
-# not exist once it is closed.
-#
-# What is blocking closing it: Flow Logs delivered to CloudWatch Logs need
-# an IAM role for delivery, and this module is applied by ci_apply (via
-# envs/prod -> apply.yml), which per this plan's Architecture section holds
-# no IAM write action at all -- "bootstrap/ owns all IAM," so a role
-# declared here would fail apply with AccessDenied on iam:CreateRole. That
-# conflict is unresolved; see the Task 2 review fix report for the two
-# options raised (a bootstrap-owned delivery role passed in the way
-# cleanup_role_arn already is, vs. an S3 destination, which needs a bucket
-# policy grant instead of a role) and escalate rather than pick one here.
-#trivy:ignore:AVD-AWS-0178
 resource "aws_vpc" "this" {
   cidr_block           = var.vpc_cidr
   enable_dns_support   = true
   enable_dns_hostnames = true
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 resource "aws_internet_gateway" "this" {
   vpc_id = aws_vpc.this.id
-  tags   = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags   = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 # trivy AVD-AWS-0164 ("Subnet associates public IP address") is declined
@@ -65,12 +81,12 @@ resource "aws_subnet" "runner" {
   cidr_block              = var.vpc_cidr
   map_public_ip_on_launch = true
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 resource "aws_route_table" "runner" {
   vpc_id = aws_vpc.this.id
-  tags   = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags   = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 resource "aws_route" "internet" {
@@ -92,7 +108,7 @@ resource "aws_vpc_endpoint" "s3" {
   service_name      = "com.amazonaws.${var.aws_region}.s3"
   vpc_endpoint_type = "Gateway"
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-s3" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-s3" })
 }
 
 resource "aws_vpc_endpoint_route_table_association" "s3" {
@@ -120,7 +136,7 @@ resource "aws_security_group" "runner" {
   # at plan time, so `length(...) == 0` cannot be evaluated and the
   # no-inbound property is untestable. Verified against OpenTofu 1.11.4.
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 # Declared with count = 0 so "the runner accepts no inbound traffic" is an
@@ -132,6 +148,10 @@ resource "aws_vpc_security_group_ingress_rule" "none" {
   security_group_id = aws_security_group.runner.id
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
+
+  # Tagged despite count = 0, so that un-gating it does not silently produce
+  # the one resource in this module CI cannot create. See local.tags.
+  tags = merge(local.tags, { Name = "${var.name_prefix}-ingress" })
 }
 
 # trivy AVD-AWS-0104 ("Security group rule allows unrestricted egress to any
@@ -153,4 +173,86 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   from_port         = 443
   to_port           = 443
   cidr_ipv4         = "0.0.0.0/0"
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-https-egress" })
+}
+
+# --- the audit trail for all of the above -----------------------------------
+#
+# Enabled, not suppressed. The AVD-AWS-0178 finding that used to be silenced
+# above the VPC was silenced on a false premise: an S3 Gateway Endpoint has no
+# ENI of its own, so the 51 TB leaves on the runner instance's OWN network
+# interface and Flow Logs record ENI traffic whatever route sent it. The
+# suppression was claiming exemption from something that was never exempt,
+# which left an instance holding credentials to 51 TB of production data --
+# with egress open to 0.0.0.0/0 on 443, deliberately -- with no record of where
+# any of it went.
+#
+# What this actually costs, because "flow logs on a 51 TB transfer" reads
+# alarming and is not: CloudWatch Logs bills per GB of log data INGESTED, and a
+# flow log emits one record per flow per aggregation window -- not per byte,
+# not per packet. rclone streams over a small number of long-lived HTTPS
+# connections, so a twelve-hour run at the ten-minute window below is on the
+# order of hundreds to low thousands of records. Megabytes of logs, for a VPC
+# that is idle between two runs a year.
+# trivy AVD-AWS-0017 ("Log group is not encrypted", LOW) is declined here, and
+# the reasoning is written out because the suppression this file just deleted
+# was declined on a claim that turned out to be false.
+#
+# What is true: CloudWatch Logs already encrypts log data at rest by default,
+# with AWS-managed keys. The finding is not "this is plaintext" -- it is "a
+# customer-managed key would give you rotation control and the ability to
+# revoke". What a flow log record contains is the five-tuple plus counters:
+# source and destination address, ports, protocol, packet and byte counts,
+# accept/reject, and a timestamp. No object keys, no credentials, no payload --
+# the 2i2c credentials live in Secrets Manager and the objects themselves never
+# appear here.
+#
+# What a CMK would cost, against that: a key policy granting
+# logs.us-west-2.amazonaws.com use of the key, roughly $1/month plus per-request
+# charges against a ~$50/month storage bill, kms: grants that ci_apply does not
+# have -- and kms:CreateKey accepts NO resource ARN, so adding it would be a new
+# unscopable write on a role this file has spent three rounds narrowing. Worst
+# of all for this particular resource: if the key becomes unavailable,
+# CloudWatch Logs can no longer read or ingest the group's data, so the failure
+# mode of the encryption is the silent loss of the audit trail that the flow log
+# exists to provide.
+#
+# Revisit if flow log records ever start carrying anything sensitive, or if this
+# project acquires a CMK for another reason -- reusing an existing key would
+# change the cost calculation entirely.
+#trivy:ignore:AVD-AWS-0017
+resource "aws_cloudwatch_log_group" "flow_logs" {
+  name = local.flow_log_group_name
+
+  # Long enough to investigate a run after the fact -- a snapshot takes about
+  # twelve hours and runs twice a year, so 30 days covers the whole window plus
+  # a month of hindsight -- and short enough that an idle VPC's records do not
+  # accumulate a bill forever.
+  retention_in_days = 30
+
+  tags = merge(local.tags, { Name = local.flow_log_group_name })
+}
+
+resource "aws_flow_log" "runner" {
+  vpc_id = aws_vpc.this.id
+
+  # ALL, not ACCEPT: a rejected connection attempt is the more interesting half
+  # of the record for a box that should be receiving none at all.
+  traffic_type = "ALL"
+
+  log_destination_type = "cloud-watch-logs"
+  log_destination      = aws_cloudwatch_log_group.flow_logs.arn
+
+  # Authored in bootstrap/, passed in by ARN. Declaring the role here would
+  # fail the apply on iam:CreateRole -- ci_apply holds no IAM write action --
+  # which is the same split modules/archive-bucket uses for cleanup_role_arn.
+  iam_role_arn = var.flow_log_role_arn
+
+  # Ten minutes rather than the one-minute alternative. A long-lived rclone
+  # connection produces one record per window, so this is roughly a tenfold
+  # reduction in records for the same visibility into who talked to whom.
+  max_aggregation_interval = 600
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }

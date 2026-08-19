@@ -66,6 +66,66 @@ run "runner_is_assumable_only_by_ec2" {
   }
 }
 
+# The flow-log delivery role. It exists because modules/copy-runner's
+# AVD-AWS-0178 suppression rested on a false claim -- a Gateway Endpoint has no
+# ENI, so the 51 TB is recorded on the runner's own interface and flow logs
+# were never exempt -- and the VPC therefore had no audit trail at all while an
+# instance held credentials to the whole archive.
+run "flow_log_role_is_assumable_only_by_the_flow_logs_service" {
+  command = plan
+
+  # A service principal, not an account and not a wildcard. This role can write
+  # into the audit trail, so anything else able to assume it could also forge
+  # or flood the record that is supposed to describe them.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.flow_logs_assume.json).Statement :
+      s.Principal.Service
+    ][0] == "vpc-flow-logs.amazonaws.com"
+    error_message = "only the VPC Flow Logs service principal may assume the delivery role"
+  }
+
+  # ci_apply's iam:PassRole is scoped to cloud-hub-backup-*, and envs/prod
+  # constructs this ARN by name rather than reading bootstrap's state. Renaming
+  # the role without renaming it there hands the flow-logs service a role that
+  # does not exist -- an apply that succeeds and a log group that stays empty.
+  assert {
+    condition     = aws_iam_role.flow_logs.name == "cloud-hub-backup-flow-logs"
+    error_message = "the delivery role name must stay cloud-hub-backup-flow-logs: the PassRole scope and the ARN envs/prod constructs both depend on it"
+  }
+}
+
+run "flow_log_role_can_only_write_this_project_s_log_streams" {
+  command = plan
+
+  # Set equality, not containment. logs:CreateLogGroup in particular must never
+  # appear: the group is an OpenTofu-managed resource with a retention policy,
+  # and a delivery role able to create groups could make untracked ones
+  # anywhere in the account.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.flow_logs.json).Statement :
+      s.Action if try(s.Sid, "") == "DeliverRunnerFlowLogs"
+      ][0]])) == toset([
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ])
+    error_message = "the delivery role holds exactly CreateLogStream and PutLogEvents; CreateLogGroup and the Describes AWS's example policy adds are deliberately absent"
+  }
+
+  # CreateLogStream and PutLogEvents authorise against the LOG-STREAM resource
+  # type, whose ARN is the group ARN plus :log-stream:. Naming the bare log
+  # group here would grant the role nothing usable, and the failure would show
+  # up only as an empty log group after a run.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.flow_logs.json).Statement :
+      s.Resource if try(s.Sid, "") == "DeliverRunnerFlowLogs"
+    ][0] == "arn:aws:logs:us-west-2:123456789012:log-group:/aws/vpc/flow-logs/cloud-hub-backup-runner:log-stream:*"
+    error_message = "the delivery role must be scoped to the log streams of this project's own flow-log group, by the same literal name modules/copy-runner creates"
+  }
+}
+
 run "cleanup_can_delete_versions_and_nothing_else" {
   command = plan
 

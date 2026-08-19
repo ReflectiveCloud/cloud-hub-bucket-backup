@@ -9,6 +9,10 @@ provider "aws" {
 
 variables {
   aws_region = "us-west-2"
+
+  # 123456789012 is AWS's documentation placeholder. This repo is public and a
+  # pytest guard fails the build on any other 12-digit run in a tracked file.
+  flow_log_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
 }
 
 run "s3_gateway_endpoint_exists_and_is_routed" {
@@ -76,6 +80,108 @@ run "no_nat_gateway_anywhere" {
   assert {
     condition     = length(aws_nat_gateway.this) == 0
     error_message = "there must be no NAT gateway: 51 TB through one costs ~$2,304 per run"
+  }
+}
+
+run "flow_log_group_is_retained_rather_than_kept_forever" {
+  command = plan
+
+  # No override_resource in this run, deliberately: both values below are
+  # literals in the configuration, so they are known at plan time. Overriding
+  # the resource to make them "known" would be asserting against the override.
+  assert {
+    condition     = aws_cloudwatch_log_group.flow_logs.retention_in_days == 30
+    error_message = "the flow-log group must set a retention: the CloudWatch default is Never Expire, which bills for an idle VPC's records forever"
+  }
+
+  # The delivery role's policy in bootstrap and ci_apply's logs grant are both
+  # scoped to this literal path, in a root that does not share state with this
+  # one. A rename here alone produces a flow log that delivers nothing, and
+  # says so only in its own LogDeliveryStatus field.
+  assert {
+    condition     = aws_cloudwatch_log_group.flow_logs.name == "/aws/vpc/flow-logs/cloud-hub-backup-runner"
+    error_message = "the flow-log group name must stay in step with bootstrap's local.flow_log_group_name"
+  }
+}
+
+run "flow_logs_record_the_runner_vpc" {
+  command = plan
+
+  # aws_vpc.this.id and the log group's arn are provider-assigned, so they are
+  # unknown at plan time, and OpenTofu 1.11.4 will not resolve an
+  # `unknown == unknown` comparison even against itself -- the same gotcha
+  # documented in the first run block. Overriding them to known literals is
+  # what makes the wiring assertions evaluable at all.
+  override_resource {
+    target = aws_vpc.this
+    values = {
+      id = "vpc-0000000000000aaaa"
+    }
+  }
+
+  override_resource {
+    target = aws_cloudwatch_log_group.flow_logs
+    values = {
+      arn = "arn:aws:logs:us-west-2:123456789012:log-group:/aws/vpc/flow-logs/cloud-hub-backup-runner"
+    }
+  }
+
+  # The whole point of the resource. A flow log attached to the subnet or to a
+  # single ENI would look identical in a diff and would stop recording the
+  # moment the runner is relaunched into a different interface.
+  assert {
+    condition     = aws_flow_log.runner.vpc_id == aws_vpc.this.id
+    error_message = "the flow log must monitor the runner VPC itself, not a subnet or an individual interface"
+  }
+
+  assert {
+    condition     = aws_flow_log.runner.log_destination == aws_cloudwatch_log_group.flow_logs.arn
+    error_message = "the flow log must deliver into this module's own log group, which is the only destination the bootstrap delivery role can write to"
+  }
+
+  # ACCEPT-only would drop exactly the records that show something trying to
+  # reach a box whose security group has no ingress rule at all.
+  assert {
+    condition     = aws_flow_log.runner.traffic_type == "ALL"
+    error_message = "flow logs must capture rejected traffic as well as accepted"
+  }
+
+  assert {
+    condition     = aws_flow_log.runner.iam_role_arn == "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
+    error_message = "the flow log must use the bootstrap-owned delivery role passed in as flow_log_role_arn"
+  }
+}
+
+# ci_apply's ec2:, logs: and ssm: grants are conditioned on
+# aws:RequestTag/Project == "cloud-hub-backup" for creates and
+# ec2:ResourceTag/Project for mutations, because EC2 resources have no name to
+# scope an ARN to. A taggable resource here that does not carry that exact tag
+# is not a cosmetic inconsistency -- CI cannot create it, and the apply stops
+# with AccessDenied on the create call.
+#
+# Asserted against `tags`, the configured map, rather than `tags_all`:
+# `tags_all` folds in the caller's provider default_tags, and envs/prod sets
+# Project to the REPO name (cloud-hub-bucket-backup) there. It is precisely
+# because the resource-level tag overrides that one that this must be checked
+# on the resource-level map.
+run "every_taggable_resource_carries_the_project_tag" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for t in [
+        aws_vpc.this.tags,
+        aws_internet_gateway.this.tags,
+        aws_subnet.runner.tags,
+        aws_route_table.runner.tags,
+        aws_vpc_endpoint.s3.tags,
+        aws_security_group.runner.tags,
+        aws_vpc_security_group_egress_rule.https.tags,
+        aws_cloudwatch_log_group.flow_logs.tags,
+        aws_flow_log.runner.tags,
+      ] : try(t["Project"], "") == "cloud-hub-backup"
+    ])
+    error_message = "every taggable resource in this module must carry Project = cloud-hub-backup: ci_apply's EC2/logs/SSM grants are conditioned on that exact tag, so an untagged resource fails the apply with AccessDenied"
   }
 }
 

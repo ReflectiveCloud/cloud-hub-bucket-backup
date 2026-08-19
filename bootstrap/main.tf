@@ -20,6 +20,57 @@ locals {
   # unknown until apply, and any unknown value inside a policy document makes
   # the rendered JSON unknown, which makes it untestable at plan time.
   oidc_provider_arn = "arn:aws:iam::${var.account_id}:oidc-provider/token.actions.githubusercontent.com"
+
+  # THE VALUE OF THIS TAG IS THE ENTIRE BOUNDARY ON ci_apply's EC2 ACCESS.
+  #
+  # EC2 resource IDs are assigned at create time, so unlike S3, SNS, Secrets
+  # Manager or CloudWatch there is no name to scope the resource element to --
+  # "arn:aws:ec2:...:vpc/*" is the tightest ARN that can be written, and it
+  # matches every VPC in the account. Tag conditions are what turn that into
+  # least privilege, which means this string has to be exactly the tag value
+  # modules/copy-runner puts on its resources.
+  #
+  # MUST MATCH modules/copy-runner/network.tf's local.project_tag. Nothing
+  # links the two automatically: bootstrap and envs/prod are separate roots
+  # with separate state. A mismatch does not fail a plan -- it fails the
+  # APPLY, with AccessDenied on the first create.
+  #
+  # A collision worth knowing about, since it is the likely way this breaks:
+  # envs/prod's provider sets default_tags { Project = "cloud-hub-bucket-backup" }
+  # -- the REPO name, one word longer than this value -- and default_tags flow
+  # into the same TagSpecification that aws:RequestTag reads. The module pins
+  # Project itself so its resource-level tag wins on the key collision. Any
+  # taggable resource added to that module WITHOUT the module's local.tags
+  # inherits the repo-name value instead and is denied at create.
+  project_tag = "cloud-hub-backup"
+
+  # Every EC2 resource type modules/copy-runner creates, as a type-scoped ARN.
+  # Used by both the tag-on-create Allow and the tag-on-mutate Allow below, so
+  # the two cannot drift apart on which types they cover.
+  #
+  # security-group-rule is deliberately NOT in this list -- it gets its own
+  # statement, for reasons written out there.
+  ec2_project_resources = [
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:vpc/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:subnet/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:internet-gateway/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:route-table/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:security-group/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:vpc-endpoint/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:vpc-flow-log/*",
+    "arn:aws:ec2:${var.aws_region}:${var.account_id}:launch-template/*",
+  ]
+
+  ec2_security_group_rules = "arn:aws:ec2:${var.aws_region}:${var.account_id}:security-group-rule/*"
+
+  # local.flow_log_group_name is defined in operational-roles.tf, next to the
+  # delivery role whose policy is scoped to the same name.
+  flow_log_group_arn = "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:${local.flow_log_group_name}"
+
+  # The SSM document that carries the copy driver. Named, so this one CAN be
+  # scoped by ARN as well as by tag -- the same cloud-hub-backup-* convention
+  # the IAM and CloudWatch scopes already use.
+  ssm_project_documents = "arn:aws:ssm:${var.aws_region}:${var.account_id}:document/cloud-hub-backup-*"
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -296,6 +347,374 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     resources = ["*"]
   }
 
+  # --- EC2 / CloudWatch Logs / SSM: the copy-runner module's own resources ---
+  #
+  # WHY THESE ARE HERE AT ALL. Until now ci_apply held no ec2:, logs: or ssm:
+  # action of any kind, while envs/prod is expected to apply
+  # modules/copy-runner: a VPC, subnet, internet gateway, route table, S3
+  # Gateway Endpoint, security group and its egress rule, the flow log and log
+  # group that give that VPC an audit trail, plus the launch template and SSM
+  # document that carry the copy driver. Every one of those would have died
+  # mid-apply with AccessDenied. It matters more than a one-off setup cost
+  # because the SSM document EMBEDS the Python scripts with file() at plan
+  # time, so every edit to copy_driver.py needs the module re-applied.
+  #
+  # HOW THEY ARE BOUNDED, and why the boundary differs per service:
+  #
+  #   * EC2 has no name to scope to -- IDs are assigned at create -- so the
+  #     resource element can only name a TYPE, and the Project tag conditions
+  #     are the whole boundary. Creates are gated on aws:RequestTag/Project
+  #     (the tag the request carries), mutations on ec2:ResourceTag/Project
+  #     (the tag the existing resource carries).
+  #   * CloudWatch Logs and SSM DO have names, so those are scoped by ARN to
+  #     one log group and to cloud-hub-backup-* documents, with a tag condition
+  #     added only where AWS's reference documents one per action.
+  #
+  # EVERY ACTION BELOW WAS CHECKED, ONE AT A TIME, against AWS's machine-
+  # readable service authorization reference (servicereference.us-east-1
+  # .amazonaws.com/v1/{ec2,logs,ssm}), not inferred from its name. Three
+  # results decided the shape of these statements, and all three are the kind
+  # that a policy which merely LOOKS scoped gets wrong:
+  #
+  #   1. Every ec2:Describe* this module needs authorises against NO resource
+  #      type at all. They cannot be scoped, by tag or by ARN, and a tag
+  #      condition on them would deny every refresh. They are on "*" below, as
+  #      reads, and that is stated rather than hidden.
+  #   2. On a create, the created type accepts aws:RequestTag but NOT
+  #      ec2:ResourceTag (it does not exist yet); on a mutation it is the exact
+  #      opposite. Using one key for both would deny half the apply. Note that
+  #      aws:RequestTag is a REQUEST-level key, so it is satisfied for every
+  #      resource in a multi-resource create -- ec2:CreateSubnet authorises
+  #      against subnet AND vpc, and both see the same request tags.
+  #   3. ec2:AuthorizeSecurityGroupEgress authorises against TWO resources:
+  #      the security group (accepts ec2:ResourceTag) and the security-group-
+  #      RULE it creates (accepts only aws:RequestTag). That split is why the
+  #      rule gets its own statement further down.
+  #
+  # ec2:RunInstances IS DELIBERATELY ABSENT. Nothing in this plan launches an
+  # instance from CI -- an operator starts a run from the launch template -- and
+  # granting it would complete the triad this file's IAM comments keep warning
+  # about: create a role, pass it, run something with it. The launch template
+  # is CI's to manage; using it is not.
+  statement {
+    sid    = "EC2NetworkReads"
+    effect = "Allow"
+    actions = [
+      # Every one of these takes no resource ARN in AWS's reference, so "*" is
+      # not laxity -- it is the only value IAM accepts. They return network
+      # configuration and metadata, never data.
+      #
+      # Each has a named caller in the module, so this list is what a refresh
+      # needs and not a precaution: DescribeVpcs / DescribeVpcAttribute /
+      # DescribeSecurityGroups / DescribeNetworkAcls / DescribeRouteTables are
+      # all read by aws_vpc alone (it exposes the VPC's default ACL, default
+      # security group and main route table as attributes); DescribePrefixLists
+      # populates aws_vpc_endpoint's prefix_list_id; the rest read the resource
+      # they are named for.
+      #
+      # DescribeVpcAttribute is the one exception worth flagging: it DOES accept
+      # the vpc resource type, so it could carry a tag condition. It is left
+      # here with the other reads because AWS's reference annotates it as a
+      # list operation, and this file already has one scar from that exact
+      # shape -- see cloudwatch:DescribeAlarms above, where authorising a list
+      # call against a specific ARN risks an AccessDenied on refresh.
+      "ec2:DescribeVpcs",
+      "ec2:DescribeVpcAttribute",
+      "ec2:DescribeSubnets",
+      "ec2:DescribeInternetGateways",
+      "ec2:DescribeRouteTables",
+      "ec2:DescribeNetworkAcls",
+      "ec2:DescribeSecurityGroups",
+      "ec2:DescribeSecurityGroupRules",
+      "ec2:DescribeVpcEndpoints",
+      "ec2:DescribePrefixLists",
+      "ec2:DescribeFlowLogs",
+      "ec2:DescribeLaunchTemplates",
+      "ec2:DescribeLaunchTemplateVersions",
+    ]
+    resources = ["*"]
+  }
+
+  # Tag-on-create. Each of these eight accepts aws:RequestTag on the type it
+  # creates (checked individually), and the AWS provider sends the resource's
+  # tags in the create call's TagSpecification, so the condition sees them.
+  #
+  # This is the statement that stops CI creating anything it is not then
+  # allowed to touch: an untagged -- or differently tagged -- VPC cannot be
+  # created at all, so the mutate statement below can safely trust the tag.
+  statement {
+    sid    = "EC2CreateProjectTaggedResources"
+    effect = "Allow"
+    actions = [
+      "ec2:CreateVpc",
+      "ec2:CreateSubnet",
+      "ec2:CreateInternetGateway",
+      "ec2:CreateRouteTable",
+      "ec2:CreateVpcEndpoint",
+      "ec2:CreateSecurityGroup",
+      "ec2:CreateFlowLogs",
+      "ec2:CreateLaunchTemplate",
+    ]
+    resources = local.ec2_project_resources
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/Project"
+      values   = [local.project_tag]
+    }
+  }
+
+  # Tag-on-mutate. ec2:ResourceTag/Project reads the tag already on the
+  # resource, so this reaches only what the statement above was allowed to
+  # create. Confirmed per action that EVERY resource type each one authorises
+  # against accepts the key -- including the second resource in the
+  # multi-resource ones (ec2:AttachInternetGateway authorises against the
+  # gateway AND the VPC; ec2:AssociateRouteTable against the route table AND
+  # the subnet; ec2:ModifyVpcEndpoint against the endpoint AND the route
+  # table). All of those carry the tag, so the condition fires and passes.
+  #
+  # ec2:CreateTags and ec2:DeleteTags are here rather than in the create
+  # statement above, and that placement is load-bearing. Conditioning them on
+  # aws:RequestTag instead would let CI stamp Project=cloud-hub-backup onto any
+  # EC2 resource in the account -- another team's VPC included -- and every
+  # mutation in this statement would then apply to it. Keyed on
+  # ec2:ResourceTag they can only retag something already ours. The cost of
+  # that choice, accepted: a tag-only edit that does not itself include the
+  # Project tag still works (the resource has it), but a resource that somehow
+  # exists WITHOUT the tag can never be brought into scope by CI. That is the
+  # right direction to fail in.
+  #
+  # ec2:RevokeSecurityGroupEgress is needed on the FIRST apply, not only on
+  # teardown: the provider deletes the default allow-all egress rule that AWS
+  # attaches to every new security group. It authorises against the security
+  # group alone, so it belongs here and not in the rule statement below.
+  statement {
+    sid    = "EC2MutateProjectTaggedResources"
+    effect = "Allow"
+    actions = [
+      "ec2:ModifyVpcAttribute",
+      "ec2:DeleteVpc",
+      "ec2:AttachInternetGateway",
+      "ec2:DetachInternetGateway",
+      "ec2:DeleteInternetGateway",
+      "ec2:ModifySubnetAttribute",
+      "ec2:DeleteSubnet",
+      "ec2:CreateRoute",
+      "ec2:DeleteRoute",
+      "ec2:ReplaceRoute",
+      "ec2:DeleteRouteTable",
+      "ec2:AssociateRouteTable",
+      "ec2:DisassociateRouteTable",
+      "ec2:ReplaceRouteTableAssociation",
+      "ec2:ModifyVpcEndpoint",
+      "ec2:DeleteVpcEndpoints",
+      "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:AuthorizeSecurityGroupIngress",
+      "ec2:RevokeSecurityGroupEgress",
+      "ec2:RevokeSecurityGroupIngress",
+      "ec2:ModifySecurityGroupRules",
+      "ec2:DeleteSecurityGroup",
+      "ec2:DeleteFlowLogs",
+      "ec2:CreateLaunchTemplateVersion",
+      "ec2:ModifyLaunchTemplate",
+      "ec2:DeleteLaunchTemplate",
+      "ec2:DeleteLaunchTemplateVersions",
+      "ec2:CreateTags",
+      "ec2:DeleteTags",
+    ]
+    resources = concat(local.ec2_project_resources, [local.ec2_security_group_rules])
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/Project"
+      values   = [local.project_tag]
+    }
+  }
+
+  # THIS ONE STATEMENT CARRIES NO TAG CONDITION, AND THAT IS THE CORRECT
+  # ANSWER RATHER THAN AN OVERSIGHT.
+  #
+  # ec2:AuthorizeSecurityGroupEgress and ...Ingress authorise against two
+  # resources: the security group being changed, and the security-group-RULE
+  # being created. The rule accepts aws:RequestTag but NOT ec2:ResourceTag --
+  # it does not exist yet -- so the statement above cannot authorise it, and
+  # IAM requires every resource in the request to be authorised by something.
+  #
+  # The obvious fix, an aws:RequestTag/Project condition here, would rest on
+  # the AWS provider sending a TagSpecification on the Authorize call for the
+  # rule. That is very likely (aws_vpc_security_group_egress_rule exposes tags
+  # precisely so rules are individually identifiable) but it cannot be
+  # confirmed without an apply, and if it is wrong the condition denies the
+  # runner's only egress rule -- silently correct-looking in every plan and
+  # every test.
+  #
+  # Leaving it off costs nothing real, because BOTH actions also authorise
+  # against the parent security group, which the tag-conditioned statement
+  # above bounds. So the reach of this statement is: create a rule on a
+  # security group that already carries Project=cloud-hub-backup. It cannot
+  # touch a rule on any other security group in the account. What it does NOT
+  # include is deliberate too -- ec2:CreateTags and ec2:DeleteTags on a rule
+  # stay in the tag-conditioned statement above, so CI cannot rewrite tags on
+  # other people's security-group rules.
+  statement {
+    sid    = "EC2AuthorizeRuleOnProjectSecurityGroup"
+    effect = "Allow"
+    actions = [
+      "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:AuthorizeSecurityGroupIngress",
+    ]
+    resources = [local.ec2_security_group_rules]
+  }
+
+  # --- CloudWatch Logs, bounded to the one flow-log group --------------------
+  #
+  # logs:CreateLogGroup is the only action of the three services here that
+  # names aws:RequestTag as an ACTION-level condition key in AWS's reference,
+  # so this is the one place a logs tag condition is certain to fire. The
+  # provider sends tags in the CreateLogGroup call, so it does.
+  #
+  # Both ARN forms are listed because CloudWatch Logs authorises some calls
+  # against the group and some against its streams, and the stream ARN is the
+  # group ARN with a ":*" suffix.
+  statement {
+    sid       = "LogsCreateProjectFlowLogGroup"
+    effect    = "Allow"
+    actions   = ["logs:CreateLogGroup"]
+    resources = [local.flow_log_group_arn, "${local.flow_log_group_arn}:*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/Project"
+      values   = [local.project_tag]
+    }
+  }
+
+  # NO TAG CONDITION HERE, DELIBERATELY, AND IT IS NOT A WIDENING.
+  #
+  # The resource element already names ONE log group by its exact path, which
+  # is tighter than any tag condition could be -- a tag matches every log group
+  # wearing it, a name matches one. AWS's reference declares
+  # aws:ResourceTag/${TagKey} on the log-group resource TYPE but lists it
+  # per-action only for the tag actions, not for PutRetentionPolicy or
+  # DeleteLogGroup, so adding it here would stake the module's apply on a key
+  # that may never be populated for those calls, in exchange for narrowing
+  # nothing.
+  #
+  # The legacy TagLogGroup / UntagLogGroup / ListTagsLogGroup trio is included
+  # alongside the modern TagResource / UntagResource / ListTagsForResource
+  # because required_providers allows any 5.9x and the two APIs changed hands
+  # inside that range. Both sets are scoped to the same single log group, so
+  # covering both costs no reach at all.
+  statement {
+    sid    = "LogsManageProjectFlowLogGroup"
+    effect = "Allow"
+    actions = [
+      "logs:DeleteLogGroup",
+      "logs:PutRetentionPolicy",
+      "logs:DeleteRetentionPolicy",
+      "logs:TagResource",
+      "logs:UntagResource",
+      "logs:ListTagsForResource",
+      "logs:TagLogGroup",
+      "logs:UntagLogGroup",
+      "logs:ListTagsLogGroup",
+    ]
+    resources = [local.flow_log_group_arn, "${local.flow_log_group_arn}:*"]
+  }
+
+  # logs:DescribeLogGroups RESISTS SCOPING COMPLETELY. It is how the provider
+  # reads aws_cloudwatch_log_group, and it authorises against no resource type
+  # at all in AWS's reference -- there is nothing to name and no tag to test.
+  # It is a read that returns log-group configuration, not log contents;
+  # reading events would need logs:GetLogEvents or logs:FilterLogEvents, which
+  # are granted nowhere in this file.
+  statement {
+    sid       = "LogsResourcelessReads"
+    effect    = "Allow"
+    actions   = ["logs:DescribeLogGroups"]
+    resources = ["*"]
+  }
+
+  # --- Systems Manager, bounded to this project's own documents -------------
+  #
+  # ssm:CreateDocument names aws:RequestTag at action level, same as
+  # logs:CreateLogGroup, and the provider sends tags on create -- so the
+  # condition fires. Note this is the tag the SSM DOCUMENT carries, which means
+  # the copy-runner module has to tag the document Task 5 adds, not only its
+  # network resources.
+  statement {
+    sid       = "SSMCreateProjectDocument"
+    effect    = "Allow"
+    actions   = ["ssm:CreateDocument"]
+    resources = [local.ssm_project_documents]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/Project"
+      values   = [local.project_tag]
+    }
+  }
+
+  # ssm:UpdateDocument is the action that gets used most often in practice, not
+  # CreateDocument: the document embeds copy_driver.py and rclone_config.py via
+  # file(), so every script change re-renders its content and re-applies it.
+  #
+  # Scoped by document name rather than by tag, for the same reason as the log
+  # group above: cloud-hub-backup-* is exact and testable, whereas AWS's
+  # reference lists a tag key per-action only for the two tag actions here --
+  # UpdateDocument, DeleteDocument, GetDocument and DescribeDocument name only
+  # ssm:DocumentType. A tag condition on those would be a bet on an
+  # undocumented key, and the failure mode is a denied apply.
+  #
+  # ssm:ModifyDocumentPermission is NOT granted: nothing in this plan shares
+  # the document with another account, and sharing an SSM document is how a
+  # document that runs arbitrary shell on a credentialed instance leaves this
+  # account. DescribeDocumentPermission (the read) is granted, because the
+  # provider reads the permissions attribute back.
+  statement {
+    sid    = "SSMManageProjectDocument"
+    effect = "Allow"
+    actions = [
+      "ssm:DescribeDocument",
+      "ssm:GetDocument",
+      "ssm:UpdateDocument",
+      "ssm:UpdateDocumentDefaultVersion",
+      "ssm:DeleteDocument",
+      "ssm:ListDocumentVersions",
+      "ssm:DescribeDocumentPermission",
+      "ssm:AddTagsToResource",
+      "ssm:RemoveTagsFromResource",
+      "ssm:ListTagsForResource",
+    ]
+    resources = [local.ssm_project_documents]
+  }
+
+  # THIS PARAMETER IS AWS'S, NOT OURS, SO NO TAG CONDITION CAN EVER APPLY.
+  #
+  # The runner's AMI comes from the public parameter
+  # /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64.
+  # AWS owns it and it carries none of this project's tags, so a
+  # Project-conditioned grant would deny the data source and fail the plan --
+  # not the apply, the PLAN, on every pull request.
+  #
+  # Public parameters are documented with an EMPTY account field in their ARN
+  # (arn:aws:ssm:<region>::parameter/...). The account-qualified form is listed
+  # as well because which one IAM presents depends on how the service resolves
+  # the request, and one wrong guess here is an AccessDenied on a read of a
+  # world-readable value. Both are pinned to the ami-amazon-linux-latest path,
+  # so neither reaches any parameter this account owns -- notably not the
+  # project's own secrets, which live in Secrets Manager and are bounded
+  # separately.
+  statement {
+    sid     = "SSMReadPublicAmiParameter"
+    effect  = "Allow"
+    actions = ["ssm:GetParameter", "ssm:GetParameters"]
+    resources = [
+      "arn:aws:ssm:${var.aws_region}::parameter/aws/service/ami-amazon-linux-latest/*",
+      "arn:aws:ssm:${var.aws_region}:${var.account_id}:parameter/aws/service/ami-amazon-linux-latest/*",
+    ]
+  }
+
   # IAM: read-only, and nothing else.
   #
   # Three earlier rounds tried to make CI's IAM *write* access safe by
@@ -342,6 +761,14 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # CI-driven apply of envs/prod with Slack configured fails with AccessDenied
   # on iam:PassRole. The role it passes is authored here, in bootstrap, so
   # ci_apply can neither create nor rewrite it.
+  #
+  # vpc-flow-logs.amazonaws.com is needed for the same reason, one plan later:
+  # ec2:CreateFlowLogs hands the delivery role to the flow-logs service through
+  # DeliverLogsPermissionArn, and AWS authorises that hand-off as an
+  # iam:PassRole to vpc-flow-logs.amazonaws.com. Without this entry the runner
+  # VPC's audit trail cannot be created by CI at all -- the module plans clean
+  # and the apply dies on iam:PassRole. cloud-hub-backup-flow-logs is authored
+  # in operational-roles.tf and can write to exactly one log group's streams.
   statement {
     effect    = "Allow"
     actions   = ["iam:PassRole"]
@@ -355,6 +782,7 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
         "states.amazonaws.com",
         "batchoperations.s3.amazonaws.com",
         "chatbot.amazonaws.com",
+        "vpc-flow-logs.amazonaws.com",
       ]
     }
   }
@@ -735,6 +1163,28 @@ resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
 #                                            caller yet.
 #
 # TODO (next plan): roles 4-5.
+#
+# NOT ONE OF THE FIVE, AND THE COUNT ABOVE IS STILL 3 OF 5 BECAUSE OF IT:
+#
+#   * cloud-hub-backup-flow-logs -- IMPLEMENTED in operational-roles.tf. A
+#     SERVICE DELIVERY role, assumed by vpc-flow-logs.amazonaws.com to write
+#     the runner VPC's flow records into one CloudWatch Logs group. It is not
+#     an operational role in the sense this list means: no part of the
+#     copy/verify pipeline assumes it, it holds no S3 access, and it exists
+#     only so a log line can be written. Counting it as a sixth would make the
+#     "5 roles the archive design needs" figure -- which the iam:PassRole
+#     scope and the naming convention were both sized against -- stop matching
+#     the design it describes. Listed here so the next reader finds it rather
+#     than concluding a role went missing.
+#
+# ALSO PENDING, AND NOT A ROLE: aws_iam_instance_profile.runner, which Task 5
+# of the snapshot-copy-lane plan declares inside modules/copy-runner. An
+# instance profile is an IAM resource, so ci_apply cannot create it either --
+# iam:CreateInstanceProfile and iam:AddRoleToInstanceProfile are both absent by
+# the same design that removed every other IAM write. It has to move here,
+# beside cloud-hub-backup-runner whose role it wraps, or Task 5's apply fails
+# the same way a role declared in a module would. Recorded during the flow-log
+# work; not fixed here, because Task 5's files do not exist yet.
 #
 # The permission sets of roles 4-5 are deliberately NOT guessed at here: they
 # follow from the batch-copy and orchestration design that a later plan

@@ -332,8 +332,9 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
       "states.amazonaws.com",
       "batchoperations.s3.amazonaws.com",
       "chatbot.amazonaws.com",
+      "vpc-flow-logs.amazonaws.com",
     ])
-    error_message = "iam:PassRole must be gated to exactly these four services; chatbot.amazonaws.com is required for the Slack alert channel and must not be dropped"
+    error_message = "iam:PassRole must be gated to exactly these five services; chatbot.amazonaws.com is required for the Slack alert channel and vpc-flow-logs.amazonaws.com for the runner VPC's audit trail -- neither may be dropped"
   }
 }
 
@@ -619,5 +620,242 @@ run "cloudwatch_and_chatbot_are_bounded_to_this_project" {
       "chatbot:ListTagsForResource",
     ])
     error_message = "only the four CloudWatch/Chatbot actions that take no resource ARN may be granted on \"*\"; everything else belongs on the project alarm or chat-configuration ARN"
+  }
+}
+
+# --- ec2 / logs / ssm: the copy-runner module's own resources -----------------
+#
+# ci_apply held no action in any of these three namespaces, so envs/prod could
+# never have applied modules/copy-runner: the VPC, subnet, gateway, route
+# table, S3 endpoint, security group, flow log, log group, launch template and
+# SSM document would each have failed with AccessDenied. The grants that fix
+# that are the widest thing added to this role since it was written, and EC2 is
+# the one service here with no name to scope an ARN to -- IDs are assigned at
+# create time -- so the Project tag conditions ARE the boundary rather than a
+# decoration on top of one.
+#
+# These assertions pin the two halves that make that boundary real: that the
+# conditions exist with the exact tag value modules/copy-runner sets, and that
+# nothing which could have been scoped was left on "*" instead.
+run "ec2_logs_and_ssm_are_bounded_by_project_tag_conditions" {
+  command = plan
+
+  # Creates are keyed on the tag in the REQUEST -- the resource does not exist
+  # yet, so ec2:ResourceTag cannot apply to them. This is what stops CI
+  # creating an untagged resource that the mutate statement would then refuse
+  # to manage, and it must match modules/copy-runner's local.project_tag.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["aws:RequestTag/Project"]
+      if try(s.Sid, "") == "EC2CreateProjectTaggedResources"
+    ][0] == "cloud-hub-backup"
+    error_message = "EC2 creates must be gated on aws:RequestTag/Project == cloud-hub-backup, the tag modules/copy-runner pins on every resource it creates"
+  }
+
+  # Mutations are keyed on the tag already ON the resource -- aws:RequestTag
+  # would be absent on most of these calls, and a condition on an absent key
+  # denies, which is how a policy that looks scoped stops a legitimate apply.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["ec2:ResourceTag/Project"]
+      if try(s.Sid, "") == "EC2MutateProjectTaggedResources"
+    ][0] == "cloud-hub-backup"
+    error_message = "EC2 mutations must be gated on ec2:ResourceTag/Project == cloud-hub-backup; with the resource element only able to name a type, this condition is the entire boundary"
+  }
+
+  # ec2:CreateTags keyed on aws:RequestTag instead would let CI stamp this
+  # project's tag onto any EC2 resource in the account and then apply every
+  # action in the mutate statement to it. It has to be in the ResourceTag
+  # statement, and nowhere else.
+  assert {
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      try(s.Sid, "") == "EC2MutateProjectTaggedResources"
+      if s.Effect == "Allow" && contains(flatten([try(s.Action, [])]), "ec2:CreateTags")
+    ])
+    error_message = "ec2:CreateTags may appear only in the ec2:ResourceTag-conditioned statement: granted on aws:RequestTag it would let CI tag another team's resource into this project's scope"
+  }
+
+  # The two services whose reference documents a tag key at ACTION level for
+  # their create call. Both are also ARN-scoped, so these conditions are
+  # belt-and-braces rather than the only boundary -- but a dropped condition
+  # here would mean CI could create an untagged log group or document that no
+  # tag-based audit would ever attribute to this project.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["aws:RequestTag/Project"]
+      if try(s.Sid, "") == "LogsCreateProjectFlowLogGroup"
+    ][0] == "cloud-hub-backup"
+    error_message = "logs:CreateLogGroup must be gated on aws:RequestTag/Project == cloud-hub-backup"
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["aws:RequestTag/Project"]
+      if try(s.Sid, "") == "SSMCreateProjectDocument"
+    ][0] == "cloud-hub-backup"
+    error_message = "ssm:CreateDocument must be gated on aws:RequestTag/Project == cloud-hub-backup"
+  }
+
+  # Stated as a rule over the whole document rather than per statement: EVERY
+  # tag-on-create action, wherever it is granted, must carry the RequestTag
+  # condition. A second statement added later that grants ec2:CreateVpc without
+  # one would silently bypass all four assertions above; this one catches it.
+  assert {
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      try(s.Condition.StringEquals["aws:RequestTag/Project"], "") == "cloud-hub-backup"
+      if s.Effect == "Allow" && length(setintersection(
+        toset(flatten([try(s.Action, [])])),
+        toset([
+          "ec2:CreateVpc",
+          "ec2:CreateSubnet",
+          "ec2:CreateInternetGateway",
+          "ec2:CreateRouteTable",
+          "ec2:CreateVpcEndpoint",
+          "ec2:CreateSecurityGroup",
+          "ec2:CreateFlowLogs",
+          "ec2:CreateLaunchTemplate",
+          "logs:CreateLogGroup",
+          "ssm:CreateDocument",
+        ])
+      )) > 0
+    ])
+    error_message = "every action that supports tag-on-create must be granted only under the aws:RequestTag/Project condition, in whichever statement it appears"
+  }
+
+  # THE LOAD-BEARING ONE, and the same shape as the CloudWatch/Chatbot
+  # assertion above. Everything left on resources = ["*"] for these three
+  # services must be exactly the reads that genuinely accept no resource ARN --
+  # checked one action at a time against AWS's service authorization reference,
+  # where every ec2:Describe* here and logs:DescribeLogGroups list no resource
+  # type at all.
+  #
+  # Set equality, so it fails in both directions: a write action added to a
+  # wildcard statement fails it, and so does an extraction that matched
+  # nothing. This is what makes "the tag conditions are the boundary" true --
+  # a create or mutate action sitting on "*" would sidestep every condition
+  # asserted above.
+  assert {
+    condition = toset([
+      for a in flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([try(s.Action, [])])
+        if s.Effect == "Allow" && flatten([try(s.Resource, [])]) == ["*"]
+      ]) : a if startswith(a, "ec2:") || startswith(a, "logs:") || startswith(a, "ssm:")
+      ]) == toset([
+      "ec2:DescribeVpcs",
+      "ec2:DescribeVpcAttribute",
+      "ec2:DescribeSubnets",
+      "ec2:DescribeInternetGateways",
+      "ec2:DescribeRouteTables",
+      "ec2:DescribeNetworkAcls",
+      "ec2:DescribeSecurityGroups",
+      "ec2:DescribeSecurityGroupRules",
+      "ec2:DescribeVpcEndpoints",
+      "ec2:DescribePrefixLists",
+      "ec2:DescribeFlowLogs",
+      "ec2:DescribeLaunchTemplates",
+      "ec2:DescribeLaunchTemplateVersions",
+      "logs:DescribeLogGroups",
+    ])
+    error_message = "only the ec2/logs reads that accept no resource ARN may be granted on \"*\"; every action that can be scoped must be, and any write action reaching this set has escaped the Project tag conditions entirely"
+  }
+
+  # CloudWatch Logs and SSM carry no tag condition on their MANAGE statements,
+  # deliberately: AWS's reference documents a tag key per-action only for their
+  # create and tag calls, and both services have real names to scope to, which
+  # is tighter than a tag (a tag matches every resource wearing it; a name
+  # matches one). That makes these two resource lists the entire boundary for
+  # those statements, so they are asserted the same way the S3, SNS and Chatbot
+  # scopes already are -- by exact value, not by containment.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "LogsManageProjectFlowLogGroup"
+      ][0]])) == toset([
+      "arn:aws:logs:us-west-2:123456789012:log-group:/aws/vpc/flow-logs/cloud-hub-backup-runner",
+      "arn:aws:logs:us-west-2:123456789012:log-group:/aws/vpc/flow-logs/cloud-hub-backup-runner:*",
+    ])
+    error_message = "CloudWatch Logs access must be bounded to this project's own flow-log group, by the same literal name modules/copy-runner creates and the delivery role writes to"
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "SSMManageProjectDocument"
+    ][0] == "arn:aws:ssm:us-west-2:123456789012:document/cloud-hub-backup-*"
+    error_message = "SSM document access must be bounded to this project's cloud-hub-backup-* documents; an SSM document runs arbitrary shell on a credentialed instance"
+  }
+
+  # The AMI lookup reads a parameter AWS owns, so no tag condition can ever
+  # apply to it -- but it must stay pinned to the public ami-amazon-linux-latest
+  # path. A wildcard reaching further would let CI read this account's own
+  # parameters. The empty-account ARN form is the documented one for public
+  # parameters and is the entry that actually has to be right.
+  assert {
+    condition = alltrue([
+      for r in flatten([[
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.Resource if try(s.Sid, "") == "SSMReadPublicAmiParameter"
+      ][0]]) :
+      endswith(r, ":parameter/aws/service/ami-amazon-linux-latest/*")
+    ])
+    error_message = "the AMI parameter grant must stay pinned to the public /aws/service/ami-amazon-linux-latest path"
+  }
+
+  assert {
+    condition = contains(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "SSMReadPublicAmiParameter"
+    ][0]]), "arn:aws:ssm:us-west-2::parameter/aws/service/ami-amazon-linux-latest/*")
+    error_message = "public SSM parameters are documented with an EMPTY account field in their ARN; dropping that form risks an AccessDenied on a read of a world-readable value, which fails the PLAN on every pull request"
+  }
+
+  # ec2:RunInstances completes the triad the IAM comments in this file keep
+  # warning about -- author a role, pass it, run something with it. ci_apply
+  # can no longer author roles, but it CAN pass cloud-hub-backup-* to
+  # ec2.amazonaws.com, and the runner role can write into the archive. Nothing
+  # in this plan launches an instance from CI: an operator starts a run from
+  # the launch template.
+  assert {
+    condition = !contains(
+      flatten([
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        flatten([try(s.Action, [])]) if s.Effect == "Allow"
+      ]),
+      "ec2:RunInstances"
+    )
+    error_message = "ci_apply must never hold ec2:RunInstances: combined with the iam:PassRole it already has for ec2.amazonaws.com, it would let CI boot an instance carrying the runner role's write access to the archive"
+  }
+
+  # The one statement in the three new services that carries no condition at
+  # all. It is correct that it does not -- the security-group-RULE created by
+  # AuthorizeSecurityGroupEgress accepts no ec2:ResourceTag (it does not exist
+  # yet), and both actions also authorise against the parent security group,
+  # which IS tag-bounded. But it must stay scoped to the rule resource type: a
+  # "*" here, or another action added to it, would be an unconditioned EC2
+  # write.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "EC2AuthorizeRuleOnProjectSecurityGroup"
+    ][0] == "arn:aws:ec2:us-west-2:123456789012:security-group-rule/*"
+    error_message = "the unconditioned security-group-rule statement must stay scoped to the security-group-rule type; its safety rests on the parent security group being tag-bounded by the mutate statement"
+  }
+
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "EC2AuthorizeRuleOnProjectSecurityGroup"
+      ][0]])) == toset([
+      "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:AuthorizeSecurityGroupIngress",
+    ])
+    error_message = "only the two Authorize actions may be granted without a tag condition, and only because each also authorises against the tag-bounded security group"
   }
 }

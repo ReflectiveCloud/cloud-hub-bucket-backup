@@ -36,3 +36,13 @@ output "cleanup_role_arn" {
     than reading it here, because the two roots do not share state.
   EOT
 }
+
+output "flow_log_role_arn" {
+  value       = aws_iam_role.flow_logs.arn
+  description = <<-EOT
+    The role VPC Flow Logs assumes to deliver the runner VPC's records to
+    CloudWatch Logs, passed into the copy-runner module as flow_log_role_arn.
+    envs/prod constructs this same ARN from the account ID rather than reading
+    it here, because the two roots do not share state.
+  EOT
+}
