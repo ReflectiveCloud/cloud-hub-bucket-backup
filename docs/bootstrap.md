@@ -24,14 +24,13 @@ aws s3api put-bucket-versioning \
 
 ## 2. Apply the bootstrap module
 
-Creates the GitHub OIDC provider and **every IAM object this project has**,
+Creates **every IAM object this project has** — seven resources in total —
 because `ci_apply` holds no IAM write action at all — a role or instance
 profile declared in a CI-applied module fails at apply time with
 `AccessDenied` on `iam:CreateRole`. Specifically:
 
 | Resource | Purpose |
 | --- | --- |
-| `aws_iam_openid_connect_provider.github` | Trusted by both CI roles |
 | `cloud-hub-backup-ci-plan` | Read-only role for pull-request builds |
 | `cloud-hub-backup-ci-apply` | Apply role, assumable only from the `prod` environment |
 | `cloud-hub-backup-chatbot` | AWS Chatbot service role — only with `enable_chatbot=true` |
@@ -40,6 +39,32 @@ profile declared in a CI-applied module fails at apply time with
 | `cloud-hub-backup-cleanup` | The only principal the archive bucket policy permits to delete a version |
 | `cloud-hub-backup-flow-logs` | Assumed by VPC Flow Logs to write the runner VPC's records |
 
+> ### This root reads the GitHub OIDC provider; it does not create one
+>
+> `main.tf` declares `data.aws_iam_openid_connect_provider.github`, not a
+> resource. AWS permits exactly one OIDC provider per URL per account, and the
+> account this project deploys into is expected to already have one for
+> `token.actions.githubusercontent.com` — created once, outside this project,
+> the same way every account that uses GitHub Actions with AWS typically has
+> exactly one, shared by every repository that federates into it.
+>
+> **If the account has no such provider, this step fails at `tofu plan`
+> already** — a data source is read at plan time, not deferred to apply — with
+> something like:
+>
+> ```
+> Error: reading IAM OIDC Provider (arn:aws:iam::<account-id>:oidc-provider/token.actions.githubusercontent.com): NoSuchEntity
+> ```
+>
+> Creating the provider is a separate, account-level action — it is not
+> something this module does, on purpose (see the comment above the data
+> source in `main.tf` for the full reasoning: a second Terraform state
+> managing the same singleton object fights the first, and this root must
+> never be able to `tofu destroy` a resource every other GitHub OIDC
+> integration in the account depends on). Create it once, by hand or in
+> whichever project already owns account-wide OIDC setup, with `client_id_list
+> = ["sts.amazonaws.com"]`, before running this step.
+>
 > ### Re-apply bootstrap before `envs/prod`, every time an operational role is added
 >
 > The last four rows above did not exist when this project's first
@@ -108,9 +133,9 @@ Record the two CI role ARNs from the output — `ci_plan_role_arn` and
 
 > **`bootstrap/` has no `backend.tf`, so its state is a local file on whichever
 > machine you just ran this on.** That file — `bootstrap/terraform.tfstate` —
-> is unversioned, unlocked, and gitignored, and it is the only record of the
-> GitHub OIDC provider and every IAM object bootstrap owns — six roles and one
-> instance profile today, per the table above, with two more roles pending in
+> is unversioned, unlocked, and gitignored, and it is the only record of every
+> IAM object bootstrap owns — six roles and one instance profile today, per
+> the table above, with two more roles pending in
 > `main.tf`'s TODO block (`cloud-hub-backup-batch-operations` and
 > `cloud-hub-backup-step-functions`, both waiting on a caller). `envs/prod`
 > uses the shared S3 backend; this root deliberately does not, because it is
@@ -125,8 +150,6 @@ Record the two CI role ARNs from the output — `ci_plan_role_arn` and
 >
 > ```bash
 > cd bootstrap
-> tofu import aws_iam_openid_connect_provider.github \
->   arn:aws:iam::<your-12-digit-account-id>:oidc-provider/token.actions.githubusercontent.com
 > tofu import aws_iam_role.ci_plan  cloud-hub-backup-ci-plan
 > tofu import aws_iam_role.ci_apply cloud-hub-backup-ci-apply
 > tofu import 'aws_iam_role.chatbot[0]' cloud-hub-backup-chatbot
@@ -156,11 +179,15 @@ Record the two CI role ARNs from the output — `ci_plan_role_arn` and
 > out by hand, and a role added there but not here turns a recovery into an
 > `EntityAlreadyExists` on exactly the resource nobody remembered.
 >
-> 2. **Delete and re-create.** Deleting the OIDC provider first is what
-> matters — it is the one resource that cannot be replaced while a duplicate
-> exists, and `aws iam delete-open-id-connect-provider --open-id-connect-
-> provider-arn <arn>` removes it. Every in-flight CI run loses its ability to
-> assume a role until the re-apply finishes.
+> 2. **Delete and re-create.** Delete each role (and its policies and
+> attachments) in the AWS console or CLI, then re-run `tofu apply` to recreate
+> them. The GitHub OIDC provider needs no attention here either way: this root
+> only reads it via a data source, so it is never part of what this state
+> loses track of, and a lost state file can no longer produce
+> `EntityAlreadyExists` on the provider the way it used to when this root
+> managed it — only on whichever of the roles above you did not delete first.
+> Every in-flight CI run loses its ability to assume a role until the
+> re-apply finishes.
 >
 > Moving this root onto the S3 backend would remove the problem, but it is a
 > design decision (it makes bootstrap depend on the bucket whose access it

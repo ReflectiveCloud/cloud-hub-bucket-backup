@@ -17,6 +17,19 @@ variables {
   source_credentials_secret_name = "cloud-hub-backup/source-credentials"
 }
 
+# data.aws_iam_openid_connect_provider.github (main.tf) is evaluated on every
+# plan in this root, including the runs below that assert only on the
+# operational roles. It is a genuine read against AWS, so without this
+# override every run here would fail trying to reach AWS instead of
+# exercising the assertions. Same override used in bootstrap/tests/oidc.tftest.hcl
+# and, for the same reason, in modules/copy-runner/tests for its AMI lookup.
+override_data {
+  target = data.aws_iam_openid_connect_provider.github
+  values = {
+    arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+  }
+}
+
 run "runner_can_write_snapshots_but_not_delete_them" {
   command = plan
 

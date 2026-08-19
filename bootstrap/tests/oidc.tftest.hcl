@@ -22,6 +22,23 @@ variables {
   aws_region        = "us-west-2"
 }
 
+# data.aws_iam_openid_connect_provider.github is a real read against AWS --
+# unlike the resource it replaced, a data source is evaluated at PLAN time,
+# not only on apply, so every `command = plan` run below would otherwise
+# reach AWS and fail here with the same credential-skip setup that lets every
+# other resource in this file plan without touching the network.
+# override_data is the sanctioned tofu test primitive for exactly this,
+# already used the same way in modules/copy-runner/tests for its AMI lookup:
+# every other resource and data source in this file still plans through the
+# real provider, so the assertions below test real values, and only this one
+# read is faked.
+override_data {
+  target = data.aws_iam_openid_connect_provider.github
+  values = {
+    arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+  }
+}
+
 run "trust_policies_are_exact_match_and_wildcard_free" {
   command = plan
 

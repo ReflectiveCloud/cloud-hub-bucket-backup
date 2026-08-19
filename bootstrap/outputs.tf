@@ -9,8 +9,12 @@ output "ci_apply_role_arn" {
 }
 
 output "github_oidc_provider_arn" {
-  value       = aws_iam_openid_connect_provider.github.arn
-  description = "The OIDC provider trusted by both CI roles."
+  value       = data.aws_iam_openid_connect_provider.github.arn
+  description = <<-EOT
+    The OIDC provider trusted by both CI roles. Read via a data source, not
+    managed by this root -- see the comment above
+    data.aws_iam_openid_connect_provider.github in main.tf for why.
+  EOT
 }
 
 output "chatbot_role_arn" {

@@ -73,13 +73,39 @@ locals {
   ssm_project_documents = "arn:aws:ssm:${var.aws_region}:${var.account_id}:document/cloud-hub-backup-*"
 }
 
-resource "aws_iam_openid_connect_provider" "github" {
-  url            = "https://token.actions.githubusercontent.com"
-  client_id_list = ["sts.amazonaws.com"]
-  thumbprint_list = [
-    "6938fd4d98bab03faadb97b34396831e3780aea1",
-    "1c58a3a8518e8759bf075b76b750d4f2df264fcd",
-  ]
+# READ, NOT OWNED -- DO NOT "FIX" THIS BACK INTO A RESOURCE.
+#
+# AWS permits exactly one OIDC provider per URL per account, and this account
+# already has one for token.actions.githubusercontent.com, created outside
+# this project. Declaring aws_iam_openid_connect_provider.github here made
+# `tofu apply` fail with EntityAlreadyExists on the provider create, which in
+# turn skipped every resource that depends_on it -- both CI roles included.
+#
+# The decision is to stop managing the provider at all, for two reasons:
+#
+#   1. AWS OIDC providers are account-wide, singleton-per-URL objects. If any
+#      other project also manages this same provider in its own Terraform,
+#      two states now fight over one AWS object: whichever side applies last
+#      wins, and the loser's thumbprints get flipped back on the next apply
+#      from the other side. Indefinitely.
+#   2. `tofu destroy` on this root would delete an account-wide resource that
+#      every other GitHub OIDC integration in this AWS account depends on --
+#      not just this project's two CI roles.
+#
+# Reading it instead of owning it sidesteps both: this root never writes the
+# provider, so it can never collide with another state's writes, and it can
+# never destroy the thing every GitHub Actions workflow in the account relies
+# on. The existing provider's ClientIDList is exactly ["sts.amazonaws.com"],
+# matching what the removed resource declared, so nothing about role
+# assumption below changes.
+#
+# If the account ever has no such provider (a fresh account, or one where it
+# was deleted), this data source's read fails the plan -- see docs/bootstrap.md
+# step 2 for what that error looks like. Creating the provider in that case is
+# a separate, account-level action outside this module's job, not something to
+# restore by re-adding the resource here.
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
 }
 
 # --- plan role: assumed by pull-request builds, read-only -------------------
@@ -114,9 +140,14 @@ resource "aws_iam_role" "ci_plan" {
   description        = "Read-only role for pull-request tofu plan runs"
   assume_role_policy = data.aws_iam_policy_document.ci_plan_assume.json
 
-  # The trust policy names the provider by constructed ARN, so the dependency
-  # must be declared explicitly.
-  depends_on = [aws_iam_openid_connect_provider.github]
+  # The trust policy names the provider by constructed ARN (local.oidc_provider_arn),
+  # not by referencing data.aws_iam_openid_connect_provider.github, so Terraform
+  # has no implicit reason to read the data source before creating this role.
+  # depends_on makes that ordering explicit anyway: it means this role is only
+  # created once the read has confirmed the provider actually exists, rather
+  # than creating a role whose trust policy names a provider that turns out
+  # not to be there.
+  depends_on = [data.aws_iam_openid_connect_provider.github]
 }
 
 resource "aws_iam_role_policy_attachment" "ci_plan_readonly" {
@@ -220,7 +251,10 @@ resource "aws_iam_role" "ci_apply" {
   description        = "Applies cloud-hub-bucket-backup infrastructure from the prod environment"
   assume_role_policy = data.aws_iam_policy_document.ci_apply_assume.json
 
-  depends_on = [aws_iam_openid_connect_provider.github]
+  # Same reasoning as ci_plan's depends_on above: the trust policy names the
+  # provider by constructed ARN, so this makes the ordering (and the
+  # provider's existence) explicit rather than implicit.
+  depends_on = [data.aws_iam_openid_connect_provider.github]
 }
 
 # Non-IAM infrastructure actions: S3, Secrets Manager containers and SNS.
