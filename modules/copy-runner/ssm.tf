@@ -59,6 +59,27 @@ resource "aws_ssm_document" "snapshot" {
         timeoutSeconds = "172800"
         runCommand = [
           "set -euo pipefail",
+          # The SSM agent registers with the service before user_data
+          # finishes running -- that race is latent on any instance, but
+          # compute.tf's user_data now downloads a release archive, verifies
+          # a checksum, and pip-installs a package, which makes it long
+          # enough to actually lose in practice. Without this guard, a
+          # command sent right after registration (which is what the runbook
+          # tells an operator to do) can start before rclone or boto3 exist,
+          # and the failure that follows is a bare ModuleNotFoundError or "no
+          # such file" several steps into the script -- not obviously a
+          # timing problem.
+          #
+          # `cloud-init status --wait` over a marker file written at the end
+          # of user_data: cloud-init already tracks the completion of the
+          # exact script this document depends on, so there is nothing to
+          # keep in sync across two files the way a marker's name would be.
+          # It also blocks until a FINAL state, so a user_data failure (exit
+          # code 2 on cloud-init >= 23.4, distinct from the crash code 1)
+          # is what fails this step, loudly, with a message that names the
+          # real cause -- rather than the copy dying later on a missing
+          # import with no obvious connection to boot timing.
+          "cloud-init status --wait || { echo 'REFUSING TO RUN: cloud-init did not finish provisioning this instance successfully -- rclone and/or boto3 may not be installed yet. Check cloud-init status and retry once it reports done.' >&2; exit 1; }",
           "mkdir -p /opt/cloud-hub-backup",
           # The scripts are embedded from the repo at plan time rather than
           # fetched from S3, so the code pytest tests is exactly the code that

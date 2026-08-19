@@ -56,24 +56,72 @@ resource "aws_launch_template" "runner" {
   #   * rclone: not in AL2023's base repos or its curated Extras/SPAL set.
   #     EPEL is NOT officially supported on AL2023 (`dnf install epel-release`
   #     fails there; that route only works on AL2), so `dnf install rclone`
-  #     has no repo to resolve against. rclone.org's own install script
-  #     autodetects the architecture (aarch64 here, for the Graviton default)
-  #     and is what its docs recommend for exactly this situation.
+  #     has no repo to resolve against.
   #   * boto3: tracked as an open, unfulfilled package request against
   #     amazonlinux/amazon-linux-2023 (issue #322) -- there is no dnf package
   #     to install, on any AL2023 release. pip3, from python3-pip, is the
   #     only route.
   # Neither claim was verified against a live instance -- this project has no
   # AWS credentials available and tofu apply is out of scope for this plan --
-  # so this is documented research, not an observed dnf/pip run. If either
-  # assumption is wrong, `set -euo pipefail` means user_data aborts silently
-  # here and the runner never gets rclone or boto3.
+  # so this is documented research, not an observed dnf/pip run.
+  #
+  # rclone is NOT installed via `curl | bash` (an earlier revision of this
+  # file did that). Piping a live URL into a root shell at every boot trades
+  # a one-time, reviewable unknown (an unpinned dnf package) for a recurring,
+  # unverifiable one (whatever that URL happens to serve THIS boot) -- on a
+  # box that, at the moment it fetches it, already holds
+  # secretsmanager:GetSecretValue for the 2i2c SOURCE credentials and
+  # wide-open 443 egress. The runner role has no s3:GetObject and no delete
+  # on the archive, so the archive is not what root code execution here would
+  # buy an attacker; the source credentials are. Root code exec at boot means
+  # silent exfiltration of the 51 TB the source credentials can read, or a
+  # poisoned copy that passes rclone's own verification and then gets sealed
+  # under the archive's 180-day COMPLIANCE retention -- unremovable, and
+  # billed for six months regardless of whether it is ever caught.
+  #
+  # Instead: a pinned release archive plus a hardcoded SHA256 checked before
+  # anything unzips or executes it, so a version bump or a hash change is a
+  # reviewable diff in THIS file, not a silent substitution at whatever
+  # moment the instance happens to boot. Both the version and the hash below
+  # were checked, not assumed: fetched from
+  # https://downloads.rclone.org/v1.75.0/SHA256SUMS AND independently
+  # re-derived by downloading rclone-v1.75.0-linux-arm64.zip and running
+  # `shasum -a 256` on it locally -- both matched.
+  #
+  # boto3 is pinned too, to the latest release on PyPI at the time this was
+  # written (1.43.74, from PyPI's JSON API). Lower stakes than rclone -- PyPI
+  # serves over TLS and will not let a version number be re-uploaded with
+  # different content, unlike a mutable install-script URL -- so no
+  # additional hash pin was added for it. But an unpinned `pip3 install
+  # boto3` would still let the exact code that runs drift on every future
+  # boot for no reason, which is the same reproducibility this project
+  # already spends effort on elsewhere (see ssm.tf's file() embedding). The
+  # fix costs one version string.
+  #
+  # unzip is added to the dnf line explicitly, not left to chance: rclone's
+  # archive needs it and there is no confirmation AL2023's base AMI ships it.
+  # Under `set -euo pipefail`, a missing unzip fails exactly as silently as
+  # the missing boto3 this round started from -- pinning the release is what
+  # makes this dependency visible at all, instead of hidden inside a script
+  # this file does not control.
   user_data = base64encode(<<-EOT
     #!/bin/bash
     set -euo pipefail
-    dnf install -y python3-pip
-    curl -fsS https://rclone.org/install.sh | bash
-    pip3 install boto3
+    dnf install -y python3-pip unzip
+
+    RCLONE_VERSION=v1.75.0
+    RCLONE_ZIP=rclone-$RCLONE_VERSION-linux-arm64.zip
+    RCLONE_SHA256=d0ad88ba4c8e285b7c9efa591e0ab643280a91741e13c27f3a9c0957ccfa5203
+
+    cd /tmp
+    curl -fsSL -o "$RCLONE_ZIP" "https://downloads.rclone.org/$RCLONE_VERSION/$RCLONE_ZIP"
+    echo "$RCLONE_SHA256  $RCLONE_ZIP" | sha256sum -c -
+    unzip -q "$RCLONE_ZIP"
+    install -m 755 "rclone-$RCLONE_VERSION-linux-arm64/rclone" /usr/local/bin/rclone
+    rm -rf "$RCLONE_ZIP" "rclone-$RCLONE_VERSION-linux-arm64"
+
+    pip3 install boto3==1.43.74
+
     mkdir -p /opt/cloud-hub-backup
   EOT
   )

@@ -76,6 +76,56 @@ run "launch_template_default_version_tracks_the_latest_version" {
   }
 }
 
+# user_data runs as root at boot, on an instance that already holds
+# secretsmanager:GetSecretValue for the source credentials and wide-open 443
+# egress. An earlier revision of this file installed rclone with
+# `curl https://rclone.org/install.sh | bash` -- unpinned and unchecksummed,
+# re-fetched and re-executed on every boot. This guards against a regression
+# back to that shape, including a switch to some OTHER install script that
+# would slip past a test that only checked for the literal old URL.
+run "rclone_is_pinned_and_checksummed_not_piped_from_a_live_url" {
+  command = plan
+
+  assert {
+    condition     = !can(regex("curl[^\"]*\\|\\s*(sudo\\s+)?(ba)?sh\\b", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "user_data must not pipe a remote URL into a shell -- download a pinned, versioned release and verify its checksum instead"
+  }
+
+  # An exact version literal (vX.Y.Z), not a floating "latest" alias.
+  assert {
+    condition     = can(regex("RCLONE_VERSION=v[0-9]+\\.[0-9]+\\.[0-9]+", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "rclone version must be pinned to an exact release literal, not a floating alias"
+  }
+
+  # downloads.rclone.org serves versioned release archives; rclone.org's own
+  # install.sh -- the URL this file used to pipe into bash -- does not live
+  # under this host.
+  assert {
+    condition     = can(regex("https://downloads\\.rclone\\.org/", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "rclone must be fetched from a specific versioned release under downloads.rclone.org, not a floating install script"
+  }
+
+  # Actually checked against a hash before anything unzips or executes it --
+  # not just downloaded alongside a hash that goes unused.
+  assert {
+    condition     = can(regex("sha256sum -c", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "the downloaded rclone archive must be verified with sha256sum -c before it is unzipped or executed"
+  }
+
+  # A real 64-character hex SHA256 literal, not just the string "sha256".
+  assert {
+    condition     = can(regex("[0-9a-f]{64}", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "a real SHA256 hash literal must be present to check the download against"
+  }
+
+  # rclone's release archive needs unzip, and AL2023's base AMI is not
+  # confirmed to ship it -- must be installed explicitly, not assumed.
+  assert {
+    condition     = can(regex("dnf install[^\n]*\\bunzip\\b", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "unzip must be installed explicitly; rclone's release archive needs it and set -euo pipefail fails silently without it"
+  }
+}
+
 run "ssm_document_targets_the_right_bucket_and_secret" {
   command = plan
 
@@ -119,5 +169,13 @@ run "ssm_document_targets_the_right_bucket_and_secret" {
   assert {
     condition     = yamldecode(aws_ssm_document.snapshot.content).parameters.SourceBucket.allowedPattern == "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
     error_message = "SourceBucket must be constrained to a valid S3 bucket name, or a value containing a single quote can break out of the shell quoting it is interpolated into"
+  }
+
+  # The SSM agent registers before user_data finishes, and user_data now
+  # downloads, verifies and installs software. Without this guard the copy
+  # can start before rclone or boto3 exist.
+  assert {
+    condition     = can(regex("cloud-init status --wait", aws_ssm_document.snapshot.content))
+    error_message = "the document must block on cloud-init before running the copy, or a command sent right after SSM registration can race user_data"
   }
 }
