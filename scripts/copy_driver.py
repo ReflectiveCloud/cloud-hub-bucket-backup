@@ -1,0 +1,138 @@
+"""Run one snapshot copy from a source bucket into the archive.
+
+Resumability is the whole design. 2i2c issues temporary credentials with a
+12-hour ceiling, and 51 TB may not fit in one window. `rclone copy` with
+--size-only lists the destination and skips what is already there, so a run
+that dies on credential expiry can be restarted with fresh credentials and
+picks up where it stopped.
+
+The one rule that matters: a resumed run MUST reuse the same snapshot month.
+Objects already written incur Deep Archive's 180-day minimum whether they are
+kept or not, so retrying into a fresh prefix orphans them and bills roughly
+six months for nothing.
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+# Two import paths on purpose. Under pytest from the repo root, `scripts` is a
+# package. On the runner both files sit side by side in /opt/cloud-hub-backup
+# with no package context, so the package import raises ModuleNotFoundError.
+# Verified working both ways.
+try:
+    from scripts.rclone_config import build_rclone_config
+except ModuleNotFoundError:  # standalone on the runner
+    from rclone_config import build_rclone_config
+
+SNAPSHOT_MONTH = re.compile(r"^\d{4}-\d{2}$")
+
+
+def snapshot_destination(archive_bucket, snapshot_month, source_bucket):
+    """Return the rclone destination path for one source bucket."""
+    if not SNAPSHOT_MONTH.match(snapshot_month or ""):
+        raise ValueError(
+            f"snapshot month {snapshot_month!r} is not YYYY-MM. A malformed "
+            "month creates a new prefix, which orphans everything already "
+            "written and bills 180 days of Deep Archive minimum for nothing."
+        )
+    return f"archive:{archive_bucket}/snapshots/{snapshot_month}/{source_bucket}"
+
+
+def rclone_argv(
+    source_bucket,
+    archive_bucket,
+    snapshot_month,
+    config_path,
+    transfers=32,
+    checkers=16,
+):
+    """Build the rclone command line.
+
+    `copy`, never `sync`: sync deletes at the destination to make it match the
+    source, which here could remove a prior snapshot.
+    """
+    return [
+        "rclone",
+        "copy",
+        f"source:{source_bucket}",
+        snapshot_destination(archive_bucket, snapshot_month, source_bucket),
+        "--config",
+        str(config_path),
+        # Checksums cannot be computed against Deep Archive objects without
+        # restoring them first, so size is the only usable comparison.
+        "--size-only",
+        "--s3-storage-class",
+        "DEEP_ARCHIVE",
+        "--transfers",
+        str(transfers),
+        "--checkers",
+        str(checkers),
+        "--stats",
+        "1m",
+        "--stats-log-level",
+        "NOTICE",
+    ]
+
+
+def fetch_source_credentials(secret_name, region):
+    """Read the 2i2c credentials the operator wrote out-of-band."""
+    import boto3
+
+    client = boto3.client("secretsmanager", region_name=region)
+    payload = client.get_secret_value(SecretId=secret_name)["SecretString"]
+    return json.loads(payload)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot-month", required=True)
+    parser.add_argument("--source-bucket", required=True)
+    parser.add_argument("--archive-bucket", required=True)
+    parser.add_argument("--secret-name", required=True)
+    parser.add_argument("--region", required=True)
+    parser.add_argument("--transfers", type=int, default=32)
+    parser.add_argument("--checkers", type=int, default=16)
+    args = parser.parse_args(argv)
+
+    # Validate before touching AWS, so a typo fails in a second rather than
+    # after a credential fetch.
+    destination = snapshot_destination(
+        args.archive_bucket, args.snapshot_month, args.source_bucket
+    )
+
+    creds = fetch_source_credentials(args.secret_name, args.region)
+    config = build_rclone_config(creds, region=args.region)
+
+    # 0600 in a temp dir: the only place these credentials touch disk.
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = Path(tmp) / "rclone.conf"
+        config_path.write_text(config)
+        config_path.chmod(0o600)
+
+        cmd = rclone_argv(
+            args.source_bucket,
+            args.archive_bucket,
+            args.snapshot_month,
+            config_path,
+            transfers=args.transfers,
+            checkers=args.checkers,
+        )
+        print(f"copying into {destination}", flush=True)
+        result = subprocess.run(cmd, check=False)
+
+    if result.returncode != 0:
+        print(
+            f"rclone exited {result.returncode}. Re-run with the SAME "
+            f"--snapshot-month {args.snapshot_month} to resume; completed "
+            "objects are skipped by --size-only.",
+            file=sys.stderr,
+        )
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
