@@ -198,6 +198,8 @@ run "every_taggable_resource_carries_the_project_tag" {
         aws_vpc_security_group_egress_rule.https.tags,
         aws_cloudwatch_log_group.flow_logs.tags,
         aws_flow_log.runner.tags,
+        aws_launch_template.runner.tags,
+        aws_ssm_document.snapshot.tags,
       ] : try(t["Project"], "") == "cloud-hub-backup"
     ])
     error_message = "every taggable resource in this module must carry Project = cloud-hub-backup: ci_apply's EC2/logs/SSM grants are conditioned on that exact tag, so an untagged resource fails the apply with AccessDenied"

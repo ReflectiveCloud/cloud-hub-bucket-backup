@@ -9,8 +9,12 @@ locals {
 #
 # The document carries the Python source inline, read from the repo by file()
 # at plan time. That keeps one source of truth: the files pytest tests are the
-# files that execute. Verified that file() survives yamlencode, that the
-# heredocs round-trip through YAML, and that the resulting shell runs.
+# files that execute. Confirmed, by rendering `tofu test -verbose` plan
+# output, that file() survives yamlencode and that the heredocs round-trip
+# through YAML unmangled. NOT confirmed by executing the resulting script on
+# an instance -- this project has no AWS credentials available and applying
+# is out of scope. That gap is real: see compute.tf's user_data comment on
+# rclone/boto3, which this same "verified" language used to overclaim past.
 resource "aws_ssm_document" "snapshot" {
   name            = "${var.name_prefix}-snapshot"
   document_type   = "Command"
@@ -28,6 +32,24 @@ resource "aws_ssm_document" "snapshot" {
       SourceBucket = {
         type        = "String"
         description = "Source bucket to copy from."
+        # Interpolated inside single quotes in a root-run shell script below
+        # ('{{ SourceBucket }}'), on an instance whose role can write into the
+        # archive. Without this, a value containing a single quote breaks out
+        # of that quoting and injects arbitrary shell commands -- unlike
+        # SnapshotMonth, S3 bucket names have no reason to allow one.
+        #
+        # This is the same S3-bucket-name pattern bootstrap/variables.tf uses
+        # for archive_bucket_name: lowercase letters, digits, dots and
+        # hyphens only, 3-63 characters, starting and ending alphanumeric.
+        # None of the allowed characters -- a-z, 0-9, ., - -- can terminate a
+        # single-quoted shell string or introduce a new command, so nothing
+        # matching this pattern can break out of the quoting it sits in. (SSM
+        # parameter validation, like most regex engines run without a
+        # multiline flag, lets `$` match just before a single trailing
+        # newline; a value smuggling one in this way still can't inject
+        # anything, because the newline stays a literal byte inside the
+        # single-quoted argument rather than closing it.)
+        allowedPattern = "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
       }
     }
     mainSteps = [{
