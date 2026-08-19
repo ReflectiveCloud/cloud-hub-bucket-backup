@@ -202,6 +202,24 @@ run "flow_log_role_can_only_write_this_project_s_log_streams" {
   }
 }
 
+# Task 5 of the snapshot-copy-lane plan: the instance profile has to live
+# here, beside the role it wraps, because ci_apply holds no IAM write action
+# and iam:CreateInstanceProfile would reopen the escalation path that removing
+# every other IAM write closed. modules/copy-runner only ever reads its ARN.
+run "runner_instance_profile_wraps_the_runner_role" {
+  command = plan
+
+  assert {
+    condition     = aws_iam_instance_profile.runner.name == "cloud-hub-backup-runner"
+    error_message = "the instance profile name must stay cloud-hub-backup-runner: ci_apply's iam:GetInstanceProfile grant and the ARN modules/copy-runner is handed both depend on it"
+  }
+
+  assert {
+    condition     = aws_iam_instance_profile.runner.role == aws_iam_role.runner.name
+    error_message = "the instance profile must wrap the runner role, not some other role"
+  }
+}
+
 run "cleanup_can_delete_versions_and_nothing_else" {
   command = plan
 
@@ -355,6 +373,24 @@ resource "aws_iam_role_policy" "runner" {
 resource "aws_iam_role_policy_attachment" "runner_ssm" {
   role       = aws_iam_role.runner.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# An instance profile is an IAM resource, so it lives here rather than in
+# modules/copy-runner: ci_apply holds no IAM write action, and granting
+# iam:CreateInstanceProfile would contradict the rule that bootstrap owns all
+# IAM (see the IAM read-only statement in main.tf). ci_apply already holds
+# iam:GetInstanceProfile on instance-profile/cloud-hub-backup-* so it can
+# refresh this resource in state without being able to create it.
+#
+# No `tags` argument: unlike modules/copy-runner (applied by ci_apply, whose
+# EC2/logs/SSM grants are conditioned on the Project tag), bootstrap is
+# applied directly by an administrator and none of its sibling resources in
+# this file -- aws_iam_role.runner, aws_iam_role.cleanup, aws_iam_role.flow_logs
+# -- carry a tags argument either. There is no local.tags in this root to
+# reference.
+resource "aws_iam_instance_profile" "runner" {
+  name = "cloud-hub-backup-runner"
+  role = aws_iam_role.runner.name
 }
 
 # --- cleanup: the only principal the archive bucket policy lets delete ------
@@ -602,6 +638,25 @@ variables {
   # 123456789012 is AWS's documentation placeholder. This repo is public and a
   # pytest guard fails the build on any other 12-digit run in a tracked file.
   flow_log_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
+
+  # Required by Task 5's compute.tf and ssm.tf, which this file's runs also
+  # plan through (every resource in the module, not just network.tf's). Not
+  # exercised by any assertion below -- just needed for the plan to succeed.
+  runner_instance_profile_arn    = "arn:aws:iam::123456789012:instance-profile/cloud-hub-backup-runner"
+  archive_bucket_name            = "example-cloud-hub-archive"
+  source_credentials_secret_name = "cloud-hub-backup/source-credentials"
+}
+
+# Task 5 added compute.tf's data "aws_ssm_parameter" "al2023_arm64", which
+# every plan in this root now evaluates, including the runs below that only
+# assert on network.tf resources. It is a genuine SSM GetParameter call, so
+# without this override every run here fails with UnrecognizedClientException
+# instead of the assertions actually being exercised.
+override_data {
+  target = data.aws_ssm_parameter.al2023_arm64
+  values = {
+    value = "ami-000000000000000ff"
+  }
 }
 
 run "s3_gateway_endpoint_exists_and_is_routed" {
@@ -768,6 +823,8 @@ run "every_taggable_resource_carries_the_project_tag" {
         aws_vpc_security_group_egress_rule.https.tags,
         aws_cloudwatch_log_group.flow_logs.tags,
         aws_flow_log.runner.tags,
+        aws_launch_template.runner.tags,
+        aws_ssm_document.snapshot.tags,
       ] : try(t["Project"], "") == "cloud-hub-backup"
     ])
     error_message = "every taggable resource in this module must carry Project = cloud-hub-backup: ci_apply's EC2/logs/SSM grants are conditioned on that exact tag, so an untagged resource fails the apply with AccessDenied"
@@ -862,6 +919,35 @@ variable "flow_log_role_arn" {
     condition     = can(regex("^arn:aws:iam::[0-9]{12}:role/.+$", var.flow_log_role_arn))
     error_message = "flow_log_role_arn must be a full IAM role ARN, arn:aws:iam::<12-digit-account>:role/<name>. An empty value here usually means the variable that feeds it is unset in GitHub Actions -- an unset vars.* expands to \"\", which overrides rather than falls back."
   }
+}
+
+variable "runner_instance_profile_arn" {
+  type        = string
+  description = <<-EOT
+    ARN of the instance profile created in bootstrap. An instance profile is an
+    IAM resource, so ci_apply cannot create it -- it can only read it.
+  EOT
+}
+
+variable "archive_bucket_name" {
+  type        = string
+  description = "Destination bucket for snapshots."
+}
+
+variable "source_credentials_secret_name" {
+  type        = string
+  description = "Secrets Manager secret the runner reads the 2i2c credentials from."
+  default     = "cloud-hub-backup/source-credentials"
+}
+
+variable "instance_type" {
+  type        = string
+  description = <<-EOT
+    Runner instance type. The default gives 30 Gbps of network baseline for
+    about $0.86/hour: at ~10 Gbps sustained, 51 TB takes roughly 12 hours for
+    about $10 of compute, inside a 12-hour credential window.
+  EOT
+  default     = "c7gn.4xlarge"
 }
 ```
 
@@ -1149,6 +1235,16 @@ output "security_group_id" {
   value       = aws_security_group.runner.id
   description = "Outbound-only security group for the runner."
 }
+
+output "launch_template_id" {
+  value       = aws_launch_template.runner.id
+  description = "Launch template the operator starts the runner from."
+}
+
+output "ssm_document_name" {
+  value       = aws_ssm_document.snapshot.name
+  description = "SSM Command document that runs one snapshot copy."
+}
 ```
 
 - [ ] **Step 6: Run the tests to verify they pass**
@@ -1278,6 +1374,71 @@ def test_empty_credential_value_is_rejected():
     blank = dict(FAKE_CREDS, aws_secret_access_key="")
     with pytest.raises(ValueError, match="aws_secret_access_key"):
         build_rclone_config(blank, region="us-west-2")
+
+
+def test_whitespace_only_credential_value_is_rejected():
+    """A value of only spaces passes a truthiness check but is exactly as
+    useless as an empty string, and would otherwise defer a confusing
+    failure to rclone."""
+    blank = dict(FAKE_CREDS, aws_secret_access_key="   ")
+    with pytest.raises(ValueError, match="aws_secret_access_key"):
+        build_rclone_config(blank, region="us-west-2")
+
+
+def test_newline_in_credential_value_is_rejected():
+    """A newline lets a credential value start a new line in the generated
+    INI body -- the first step toward injecting a second section."""
+    tampered = dict(FAKE_CREDS, aws_session_token="tok" + "e" * 20 + "\n" + "e" * 20)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(tampered, region="us-west-2")
+
+
+def test_carriage_return_in_credential_value_is_rejected():
+    tampered = dict(FAKE_CREDS, aws_session_token="tok" + "e" * 20 + "\r" + "e" * 20)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(tampered, region="us-west-2")
+
+
+def test_square_bracket_in_credential_value_is_rejected():
+    """A bracket lets a credential value open (or close) an INI section
+    header, which a newline alone could not do from mid-line."""
+    tampered = dict(FAKE_CREDS, aws_session_token="tok" + "e" * 20 + "[" + "e" * 20)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(tampered, region="us-west-2")
+
+
+def test_injection_attempt_cannot_produce_a_second_archive_section():
+    """Prove the actual attack is closed, not just that a lone character is
+    rejected. A corrupted or tampered session token that smuggles a second
+    ``[archive]`` header ahead of the real one is exactly the shape that
+    would let attacker-supplied static keys win over the real remote's
+    ``env_auth`` -- a lenient INI reader (the kind rclone itself uses)
+    merges same-named sections and keeps the first value seen for any key
+    the two share, while adopting whichever new keys either one introduces.
+    """
+    hijack_key = "ASIA" + "HIJACKEDKEYID999"
+    injected_token = "tok" + "e" * 20 + "\n[archive]\naccess_key_id = " + hijack_key
+
+    # First, demonstrate the mechanism in isolation: if this string ever
+    # reached a config body unchecked, a lenient parser would read the
+    # attacker's access_key_id into the "archive" section alongside the
+    # real section's env_auth, not a clean second section that some
+    # stricter reader might reject outright.
+    minimal_unvalidated_shape = (
+        f"[source]\nsession_token = {injected_token}\n\n"
+        "[archive]\nenv_auth = true\n"
+    )
+    lenient = configparser.ConfigParser(strict=False)
+    lenient.read_string(minimal_unvalidated_shape)
+    assert lenient["archive"]["access_key_id"] == hijack_key
+    assert lenient["archive"]["env_auth"] == "true"
+
+    # Now confirm build_rclone_config itself refuses this payload outright,
+    # so no rclone.conf body -- corrupted or otherwise -- is ever produced
+    # from it.
+    injected = dict(FAKE_CREDS, aws_session_token=injected_token)
+    with pytest.raises(ValueError, match="aws_session_token"):
+        build_rclone_config(injected, region="us-west-2")
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -1394,9 +1555,35 @@ Create `tests/test_copy_driver.py`:
 """The copy driver's argument construction is where prefix discipline and
 resumability actually live, so it is tested directly rather than through a
 subprocess."""
+import os
+import stat
+import subprocess
+
 import pytest
 
+from scripts import copy_driver
 from scripts.copy_driver import rclone_argv, snapshot_destination
+
+# Assembled from fragments at runtime so no credential-shaped literal ever
+# sits in this file's source text (mirrors tests/test_rclone_config.py).
+FAKE_CREDS = {
+    "aws_access_key_id": "ASIA" + "EXAMPLEKEYID1234",
+    "aws_secret_access_key": "s3cr3t" + "0" * 34,
+    "aws_session_token": "tok" + "e" * 200,
+}
+
+MAIN_ARGV = [
+    "--snapshot-month",
+    "2026-08",
+    "--source-bucket",
+    "src-bucket",
+    "--archive-bucket",
+    "arch-bucket",
+    "--secret-name",
+    "fake-secret",
+    "--region",
+    "us-west-2",
+]
 
 
 def test_destination_is_month_then_source_bucket():
@@ -1432,6 +1619,27 @@ def test_argv_sets_deep_archive_storage_class():
     assert argv[argv.index("--s3-storage-class") + 1] == "DEEP_ARCHIVE"
 
 
+def test_argv_disables_the_post_upload_head_request():
+    """Without --s3-no-head the copy fails on EVERY object, one round trip
+    after each successful upload.
+
+    rclone HEADs each object it has just written to confirm the PUT landed,
+    and HeadObject authorises as s3:GetObject. The runner role has no
+    s3:GetObject at all -- bootstrap/operational-roles.tf grants PutObject,
+    AbortMultipartUpload and ListMultipartUploadParts and nothing that reads
+    -- and modules/copy-runner/tests/compute.tftest.hcl treats that absence as
+    a security property.
+
+    So this assertion is one half of a pair that must move together. Deleting
+    the flag to get rclone's integrity check back requires granting the runner
+    read access to the archive, which is an IAM design decision that undoes
+    the read-blind posture on purpose -- not a one-line edit to the driver.
+    Reading back what landed belongs to the verification plan, running as a
+    different principal.
+    """
+    assert "--s3-no-head" in rclone_argv("s", "a", "2026-08", "/tmp/c")
+
+
 def test_argv_never_deletes_at_the_destination():
     """`rclone copy` never deletes; `rclone sync` does. Using sync here could
     remove a prior snapshot. Guard against anyone 'improving' it."""
@@ -1458,6 +1666,118 @@ def test_malformed_snapshot_month_is_rejected(bad):
     Deep Archive minimum for nothing."""
     with pytest.raises(ValueError, match="YYYY-MM"):
         snapshot_destination("arch", bad, "src")
+
+
+def test_main_validates_month_before_fetching_credentials(monkeypatch):
+    """Ordering matters: fetching credentials is a network round trip to AWS
+    Secrets Manager. If a refactor ever hoisted that fetch above the month
+    check, a typo'd month would cost a slow (and billable) API call before
+    failing, instead of failing in under a second.
+
+    Asserting that main() raises is not enough to pin this down -- if the
+    fetch ran first and then something downstream also happened to raise a
+    ValueError, the exception-type assertion alone would still pass. Only
+    recording whether the fetch (and, for good measure, rclone itself) was
+    ever invoked actually proves the ordering.
+    """
+    fetch_calls = []
+    run_calls = []
+
+    def fake_fetch(secret_name, region):
+        fetch_calls.append((secret_name, region))
+        return dict(FAKE_CREDS)
+
+    def fake_run(cmd, **kwargs):
+        run_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(copy_driver, "fetch_source_credentials", fake_fetch)
+    monkeypatch.setattr(copy_driver.subprocess, "run", fake_run)
+
+    bad_argv = list(MAIN_ARGV)
+    bad_argv[bad_argv.index("2026-08")] = "not-a-month"
+
+    with pytest.raises(ValueError, match="YYYY-MM"):
+        copy_driver.main(bad_argv)
+
+    assert fetch_calls == []
+    assert run_calls == []
+
+
+def test_main_never_puts_credential_values_in_rclone_argv(monkeypatch):
+    """The credentials must reach rclone only through the generated config
+    file's --config path, never as a bare argv token -- argv is visible to
+    anything that can run `ps` on the box, a config file with mode 0600 is
+    not."""
+    captured = {}
+
+    def fake_fetch(secret_name, region):
+        return dict(FAKE_CREDS)
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(copy_driver, "fetch_source_credentials", fake_fetch)
+    monkeypatch.setattr(copy_driver.subprocess, "run", fake_run)
+
+    copy_driver.main(list(MAIN_ARGV))
+
+    cmd_text = " ".join(str(arg) for arg in captured["cmd"])
+    for value in FAKE_CREDS.values():
+        assert value not in cmd_text
+
+
+def test_main_writes_config_file_with_mode_0600(monkeypatch):
+    """Checking the file's mode after main() returns proves nothing: the
+    TemporaryDirectory is deleted as soon as the `with` block exits, which
+    happens before main() returns. The only point where the file can be
+    inspected is from inside the monkeypatched subprocess.run, at the exact
+    moment rclone would have been invoked against it."""
+    observed = {}
+
+    def fake_fetch(secret_name, region):
+        return dict(FAKE_CREDS)
+
+    def fake_run(cmd, **kwargs):
+        config_path = cmd[cmd.index("--config") + 1]
+        observed["mode"] = stat.S_IMODE(os.stat(config_path).st_mode)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(copy_driver, "fetch_source_credentials", fake_fetch)
+    monkeypatch.setattr(copy_driver.subprocess, "run", fake_run)
+
+    copy_driver.main(list(MAIN_ARGV))
+
+    assert observed["mode"] == 0o600
+
+
+def test_main_resume_message_names_the_same_snapshot_month(monkeypatch, capsys):
+    """On a non-zero rclone exit, the operator must be told to re-run with
+    the SAME snapshot month -- a different one would orphan everything
+    already written. A distinctive month, unlikely to appear anywhere else
+    in the driver's source, guards against a hardcoded string passing this
+    test by accident."""
+    distinctive_month = "2031-11"
+
+    def fake_fetch(secret_name, region):
+        return dict(FAKE_CREDS)
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 17)
+
+    monkeypatch.setattr(copy_driver, "fetch_source_credentials", fake_fetch)
+    monkeypatch.setattr(copy_driver.subprocess, "run", fake_run)
+
+    argv = list(MAIN_ARGV)
+    argv[argv.index("2026-08")] = distinctive_month
+
+    returncode = copy_driver.main(argv)
+
+    stderr = capsys.readouterr().err
+    assert returncode == 17
+    assert distinctive_month in stderr
+    assert "--snapshot-month" in stderr
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -1542,6 +1862,32 @@ def rclone_argv(
         "--size-only",
         "--s3-storage-class",
         "DEEP_ARCHIVE",
+        # WITHOUT THIS FLAG EVERY OBJECT FAILS, one HTTP round trip after it
+        # uploaded successfully. rclone HEADs each object it has just written
+        # to confirm the PUT landed with the size and metadata it sent, and
+        # HeadObject authorises as s3:GetObject -- which the runner role
+        # deliberately does not have. bootstrap/operational-roles.tf grants it
+        # PutObject, AbortMultipartUpload and ListMultipartUploadParts and
+        # nothing that reads an object back.
+        #
+        # DO NOT DELETE THIS TO "RESTORE THE INTEGRITY CHECK". Making the HEAD
+        # succeed means granting the runner s3:GetObject on the archive, which
+        # dismantles the read-blind posture that IAM policy and
+        # modules/copy-runner/tests/compute.tftest.hcl were both written to
+        # enforce. Reading back what landed belongs to the verification plan,
+        # running as a different principal. If you believe this flag has to
+        # go, the change is an IAM design decision, not a one-line edit here.
+        #
+        # What is actually given up, per rclone's own help text for the flag:
+        # for a source of known length -- every S3 object -- rclone builds the
+        # object's metadata from the PUT response rather than re-reading it,
+        # and "setting this flag increases the chance for undetected upload
+        # failures, in particular an incorrect size", though "in practice the
+        # chance ... is very small even with this flag". The multipart ETag
+        # comparison is NOT lost: that ETag arrives on the
+        # CompleteMultipartUpload response, so a corrupted multipart upload is
+        # still caught. Only the single-part re-read goes away.
+        "--s3-no-head",
         "--transfers",
         str(transfers),
         "--checkers",
@@ -1694,6 +2040,10 @@ variables {
   runner_instance_profile_arn    = "arn:aws:iam::123456789012:instance-profile/cloud-hub-backup-runner"
   archive_bucket_name            = "example-cloud-hub-archive"
   source_credentials_secret_name = "cloud-hub-backup/source-credentials"
+
+  # Required by network.tf, which every plan in this root also evaluates.
+  # 123456789012 is AWS's documentation placeholder; see network.tftest.hcl.
+  flow_log_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
 }
 
 # The AMI lookup is a genuine SSM GetParameter call, so without this override
@@ -1740,6 +2090,70 @@ run "instance_uses_the_runner_role_and_has_a_public_ip" {
   }
 }
 
+# image_id tracks a live SSM AMI alias, so most plans cut a new launch
+# template version. The runbook launches by launch_template_id alone, which
+# resolves $Default -- without update_default_version, $Default stays pinned
+# at version 1 forever and every future change (a user_data fix included)
+# would plan and apply clean while silently never taking effect.
+run "launch_template_default_version_tracks_the_latest_version" {
+  command = plan
+
+  assert {
+    condition     = aws_launch_template.runner.update_default_version == true
+    error_message = "the launch template must advance $Default on every version, or launch_template_id silently keeps booting the original AMI and user_data forever"
+  }
+}
+
+# user_data runs as root at boot, on an instance that already holds
+# secretsmanager:GetSecretValue for the source credentials and wide-open 443
+# egress. An earlier revision of this file installed rclone with
+# `curl https://rclone.org/install.sh | bash` -- unpinned and unchecksummed,
+# re-fetched and re-executed on every boot. This guards against a regression
+# back to that shape, including a switch to some OTHER install script that
+# would slip past a test that only checked for the literal old URL.
+run "rclone_is_pinned_and_checksummed_not_piped_from_a_live_url" {
+  command = plan
+
+  assert {
+    condition     = !can(regex("curl[^\"]*\\|\\s*(sudo\\s+)?(ba)?sh\\b", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "user_data must not pipe a remote URL into a shell -- download a pinned, versioned release and verify its checksum instead"
+  }
+
+  # An exact version literal (vX.Y.Z), not a floating "latest" alias.
+  assert {
+    condition     = can(regex("RCLONE_VERSION=v[0-9]+\\.[0-9]+\\.[0-9]+", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "rclone version must be pinned to an exact release literal, not a floating alias"
+  }
+
+  # downloads.rclone.org serves versioned release archives; rclone.org's own
+  # install.sh -- the URL this file used to pipe into bash -- does not live
+  # under this host.
+  assert {
+    condition     = can(regex("https://downloads\\.rclone\\.org/", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "rclone must be fetched from a specific versioned release under downloads.rclone.org, not a floating install script"
+  }
+
+  # Actually checked against a hash before anything unzips or executes it --
+  # not just downloaded alongside a hash that goes unused.
+  assert {
+    condition     = can(regex("sha256sum -c", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "the downloaded rclone archive must be verified with sha256sum -c before it is unzipped or executed"
+  }
+
+  # A real 64-character hex SHA256 literal, not just the string "sha256".
+  assert {
+    condition     = can(regex("[0-9a-f]{64}", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "a real SHA256 hash literal must be present to check the download against"
+  }
+
+  # rclone's release archive needs unzip, and AL2023's base AMI is not
+  # confirmed to ship it -- must be installed explicitly, not assumed.
+  assert {
+    condition     = can(regex("dnf install[^\n]*\\bunzip\\b", base64decode(aws_launch_template.runner.user_data)))
+    error_message = "unzip must be installed explicitly; rclone's release archive needs it and set -euo pipefail fails silently without it"
+  }
+}
+
 run "ssm_document_targets_the_right_bucket_and_secret" {
   command = plan
 
@@ -1760,13 +2174,37 @@ run "ssm_document_targets_the_right_bucket_and_secret" {
 
   # Nothing else delivers the scripts to the instance, so if the embedding is
   # dropped the document invokes a file that does not exist.
+  #
+  # Matched on a real definition from each file's body, not on the heredoc
+  # marker name (e.g. "RCLONE_CONFIG_PY") -- that marker is a literal string
+  # in ssm.tf regardless of what file() returns, so it would still match even
+  # against an empty embed. def build_rclone_config / def rclone_argv can
+  # only appear here if the actual file contents made it into the document.
   assert {
-    condition     = can(regex("RCLONE_CONFIG_PY", aws_ssm_document.snapshot.content))
+    condition     = can(regex("def build_rclone_config", aws_ssm_document.snapshot.content))
     error_message = "document must embed rclone_config.py; nothing else puts it on the runner"
   }
   assert {
     condition     = can(regex("def rclone_argv", aws_ssm_document.snapshot.content))
     error_message = "document must embed copy_driver.py; nothing else puts it on the runner"
+  }
+
+  # SourceBucket is interpolated inside single quotes in the runCommand
+  # script. Without an allowedPattern, a value containing a single quote
+  # breaks out of that quoting and injects arbitrary shell commands on an
+  # instance whose role can write into the archive. document_format is YAML,
+  # so this decodes with yamldecode, not jsondecode.
+  assert {
+    condition     = yamldecode(aws_ssm_document.snapshot.content).parameters.SourceBucket.allowedPattern == "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    error_message = "SourceBucket must be constrained to a valid S3 bucket name, or a value containing a single quote can break out of the shell quoting it is interpolated into"
+  }
+
+  # The SSM agent registers before user_data finishes, and user_data now
+  # downloads, verifies and installs software. Without this guard the copy
+  # can start before rclone or boto3 exist.
+  assert {
+    condition     = can(regex("cloud-init status --wait", aws_ssm_document.snapshot.content))
+    error_message = "the document must block on cloud-init before running the copy, or a command sent right after SSM registration can race user_data"
   }
 }
 ```
@@ -1832,6 +2270,15 @@ resource "aws_launch_template" "runner" {
   image_id      = data.aws_ssm_parameter.al2023_arm64.value
   instance_type = var.instance_type
 
+  # Without this, `image_id` tracking a live SSM alias cuts a new launch
+  # template VERSION on most plans while $Default stays pinned at version 1.
+  # The runbook launches by launch_template_id alone, which resolves
+  # $Default -- so without this, every future apply (including a fix to
+  # user_data below) would plan clean, apply clean, and then be silently
+  # ignored: the runner would keep booting the AMI and script captured in
+  # version 1 forever.
+  update_default_version = true
+
   iam_instance_profile {
     arn = var.runner_instance_profile_arn
   }
@@ -1863,10 +2310,77 @@ resource "aws_launch_template" "runner" {
     }
   }
 
+  # Neither rclone nor boto3 has an AL2023 dnf package -- checked against
+  # AWS's own AL2023 docs and its package-request tracker, not assumed:
+  #   * rclone: not in AL2023's base repos or its curated Extras/SPAL set.
+  #     EPEL is NOT officially supported on AL2023 (`dnf install epel-release`
+  #     fails there; that route only works on AL2), so `dnf install rclone`
+  #     has no repo to resolve against.
+  #   * boto3: tracked as an open, unfulfilled package request against
+  #     amazonlinux/amazon-linux-2023 (issue #322) -- there is no dnf package
+  #     to install, on any AL2023 release. pip3, from python3-pip, is the
+  #     only route.
+  # Neither claim was verified against a live instance -- this project has no
+  # AWS credentials available and tofu apply is out of scope for this plan --
+  # so this is documented research, not an observed dnf/pip run.
+  #
+  # rclone is NOT installed via `curl | bash` (an earlier revision of this
+  # file did that). Piping a live URL into a root shell at every boot trades
+  # a one-time, reviewable unknown (an unpinned dnf package) for a recurring,
+  # unverifiable one (whatever that URL happens to serve THIS boot) -- on a
+  # box that, at the moment it fetches it, already holds
+  # secretsmanager:GetSecretValue for the 2i2c SOURCE credentials and
+  # wide-open 443 egress. The runner role has no s3:GetObject and no delete
+  # on the archive, so the archive is not what root code execution here would
+  # buy an attacker; the source credentials are. Root code exec at boot means
+  # silent exfiltration of the 51 TB the source credentials can read, or a
+  # poisoned copy that passes rclone's own verification and then gets sealed
+  # under the archive's 180-day COMPLIANCE retention -- unremovable, and
+  # billed for six months regardless of whether it is ever caught.
+  #
+  # Instead: a pinned release archive plus a hardcoded SHA256 checked before
+  # anything unzips or executes it, so a version bump or a hash change is a
+  # reviewable diff in THIS file, not a silent substitution at whatever
+  # moment the instance happens to boot. Both the version and the hash below
+  # were checked, not assumed: fetched from
+  # https://downloads.rclone.org/v1.75.0/SHA256SUMS AND independently
+  # re-derived by downloading rclone-v1.75.0-linux-arm64.zip and running
+  # `shasum -a 256` on it locally -- both matched.
+  #
+  # boto3 is pinned too, to the latest release on PyPI at the time this was
+  # written (1.43.74, from PyPI's JSON API). Lower stakes than rclone -- PyPI
+  # serves over TLS and will not let a version number be re-uploaded with
+  # different content, unlike a mutable install-script URL -- so no
+  # additional hash pin was added for it. But an unpinned `pip3 install
+  # boto3` would still let the exact code that runs drift on every future
+  # boot for no reason, which is the same reproducibility this project
+  # already spends effort on elsewhere (see ssm.tf's file() embedding). The
+  # fix costs one version string.
+  #
+  # unzip is added to the dnf line explicitly, not left to chance: rclone's
+  # archive needs it and there is no confirmation AL2023's base AMI ships it.
+  # Under `set -euo pipefail`, a missing unzip fails exactly as silently as
+  # the missing boto3 this round started from -- pinning the release is what
+  # makes this dependency visible at all, instead of hidden inside a script
+  # this file does not control.
   user_data = base64encode(<<-EOT
     #!/bin/bash
     set -euo pipefail
-    dnf install -y rclone python3-pip
+    dnf install -y python3-pip unzip
+
+    RCLONE_VERSION=v1.75.0
+    RCLONE_ZIP=rclone-$RCLONE_VERSION-linux-arm64.zip
+    RCLONE_SHA256=d0ad88ba4c8e285b7c9efa591e0ab643280a91741e13c27f3a9c0957ccfa5203
+
+    cd /tmp
+    curl -fsSL -o "$RCLONE_ZIP" "https://downloads.rclone.org/$RCLONE_VERSION/$RCLONE_ZIP"
+    echo "$RCLONE_SHA256  $RCLONE_ZIP" | sha256sum -c -
+    unzip -q "$RCLONE_ZIP"
+    install -m 755 "rclone-$RCLONE_VERSION-linux-arm64/rclone" /usr/local/bin/rclone
+    rm -rf "$RCLONE_ZIP" "rclone-$RCLONE_VERSION-linux-arm64"
+
+    pip3 install boto3==1.43.74
+
     mkdir -p /opt/cloud-hub-backup
   EOT
   )
@@ -1894,8 +2408,12 @@ locals {
 #
 # The document carries the Python source inline, read from the repo by file()
 # at plan time. That keeps one source of truth: the files pytest tests are the
-# files that execute. Verified that file() survives yamlencode, that the
-# heredocs round-trip through YAML, and that the resulting shell runs.
+# files that execute. Confirmed, by rendering `tofu test -verbose` plan
+# output, that file() survives yamlencode and that the heredocs round-trip
+# through YAML unmangled. NOT confirmed by executing the resulting script on
+# an instance -- this project has no AWS credentials available and applying
+# is out of scope. That gap is real: see compute.tf's user_data comment on
+# rclone/boto3, which this same "verified" language used to overclaim past.
 resource "aws_ssm_document" "snapshot" {
   name            = "${var.name_prefix}-snapshot"
   document_type   = "Command"
@@ -1906,13 +2424,31 @@ resource "aws_ssm_document" "snapshot" {
     description   = "Run one snapshot copy into the archive bucket."
     parameters = {
       SnapshotMonth = {
-        type        = "String"
-        description = "Snapshot prefix month, YYYY-MM. Reuse the SAME value when resuming a failed run."
+        type           = "String"
+        description    = "Snapshot prefix month, YYYY-MM. Reuse the SAME value when resuming a failed run."
         allowedPattern = "^[0-9]{4}-[0-9]{2}$"
       }
       SourceBucket = {
         type        = "String"
         description = "Source bucket to copy from."
+        # Interpolated inside single quotes in a root-run shell script below
+        # ('{{ SourceBucket }}'), on an instance whose role can write into the
+        # archive. Without this, a value containing a single quote breaks out
+        # of that quoting and injects arbitrary shell commands -- unlike
+        # SnapshotMonth, S3 bucket names have no reason to allow one.
+        #
+        # This is the same S3-bucket-name pattern bootstrap/variables.tf uses
+        # for archive_bucket_name: lowercase letters, digits, dots and
+        # hyphens only, 3-63 characters, starting and ending alphanumeric.
+        # None of the allowed characters -- a-z, 0-9, ., - -- can terminate a
+        # single-quoted shell string or introduce a new command, so nothing
+        # matching this pattern can break out of the quoting it sits in. (SSM
+        # parameter validation, like most regex engines run without a
+        # multiline flag, lets `$` match just before a single trailing
+        # newline; a value smuggling one in this way still can't inject
+        # anything, because the newline stays a literal byte inside the
+        # single-quoted argument rather than closing it.)
+        allowedPattern = "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
       }
     }
     mainSteps = [{
@@ -1922,6 +2458,27 @@ resource "aws_ssm_document" "snapshot" {
         timeoutSeconds = "172800"
         runCommand = [
           "set -euo pipefail",
+          # The SSM agent registers with the service before user_data
+          # finishes running -- that race is latent on any instance, but
+          # compute.tf's user_data now downloads a release archive, verifies
+          # a checksum, and pip-installs a package, which makes it long
+          # enough to actually lose in practice. Without this guard, a
+          # command sent right after registration (which is what the runbook
+          # tells an operator to do) can start before rclone or boto3 exist,
+          # and the failure that follows is a bare ModuleNotFoundError or "no
+          # such file" several steps into the script -- not obviously a
+          # timing problem.
+          #
+          # `cloud-init status --wait` over a marker file written at the end
+          # of user_data: cloud-init already tracks the completion of the
+          # exact script this document depends on, so there is nothing to
+          # keep in sync across two files the way a marker's name would be.
+          # It also blocks until a FINAL state, so a user_data failure (exit
+          # code 2 on cloud-init >= 23.4, distinct from the crash code 1)
+          # is what fails this step, loudly, with a message that names the
+          # real cause -- rather than the copy dying later on a missing
+          # import with no obvious connection to boot timing.
+          "cloud-init status --wait || { echo 'REFUSING TO RUN: cloud-init did not finish provisioning this instance successfully -- rclone and/or boto3 may not be installed yet. Check cloud-init status and retry once it reports done.' >&2; exit 1; }",
           "mkdir -p /opt/cloud-hub-backup",
           # The scripts are embedded from the repo at plan time rather than
           # fetched from S3, so the code pytest tests is exactly the code that
@@ -2070,11 +2627,40 @@ A snapshot copies both source buckets into the archive under one dated
 prefix. It is started by a person, because 2i2c issues temporary credentials
 that no scheduled job can hold.
 
-Budget half a day of elapsed time and about $10 of compute. Nothing here is
-irreversible except the eventual Object Lock retention, which a later plan
-applies only after verification.
+> ## What this run commits you to, before you run anything
+>
+> **The first object that lands starts a 180-day charge that nothing cancels.**
+> Deep Archive bills a 180-day minimum storage duration *per object*: deleting
+> an object sooner does not refund the remainder, it bills it immediately. At
+> us-west-2 list price (~$0.00099 per GB-month), 51 TB is about **$52 a month
+> — so roughly $300 committed the moment the copy starts writing**, whether
+> the run finishes, whether the data turns out to be correct, and whether you
+> delete it ten minutes later. Deep Archive also bills a per-object metadata
+> overhead, so a very large object count pushes this figure up rather than
+> down.
+>
+> That is the decision, and it is made *before* you send the first command,
+> not at the end. Be sure of the source buckets and the snapshot month first.
+>
+> The rest is cheap or reversible: about **$10 of compute** for a ~12-hour run
+> on a runner you terminate afterwards, and **no Object Lock retention is
+> applied by this runbook** — a later plan does that, and only after
+> verification. Until then the objects are deletable (by the cleanup role) and
+> the only thing you cannot undo is the money.
 
 ## Before you start
+
+**Use an administrator identity. CI credentials cannot run this runbook.**
+Every AWS command below is outside `ci_apply`'s permissions, on purpose.
+`ec2:RunInstances` is deliberately absent — `bootstrap/main.tf` says why:
+granting it would complete the create-a-role / pass-it / run-something-with-it
+triad that this project's IAM design exists to break. `ssm:SendCommand` and
+`ec2:TerminateInstances` are absent for the same reason, and
+`secretsmanager:PutSecretValue` because a third party's credentials must never
+be something CI can write. CI *builds and manages* the launch template and the
+SSM document; **using** them is an administrator action. If something here
+returns `AccessDenied`, check which identity you are holding before you change
+any policy.
 
 1. **Get fresh credentials from 2i2c.** Ask for all three parts — access key
    id, secret access key, **and session token**. Temporary credentials are
@@ -2083,14 +2669,46 @@ applies only after verification.
    ceiling, but the issuer may grant less.
 
 2. **Write them into Secrets Manager.** They never pass through OpenTofu, so
-   this is out-of-band and deliberate:
+   this is out-of-band and deliberate.
+
+   **Do not pass them as `--secret-string '{...}'`.** A command's arguments
+   are world-readable in `ps` for as long as it runs, and the whole line is
+   appended to your shell history file, where a third party's live session
+   token then sits in plaintext long after it expires. Go through a
+   short-lived file instead:
+
+   ```bash
+   umask 077                     # so the file is created 0600, not 0644
+   CREDS_FILE="$(mktemp)"
+   ```
+
+   Now open `$CREDS_FILE` in an editor and paste this shape into it, filling
+   in the three values 2i2c gave you:
+
+   ```json
+   {"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}
+   ```
+
+   ```bash
+   "${EDITOR:-vi}" "$CREDS_FILE"
+   ```
+
+   Use an editor rather than `echo` or a heredoc: anything you type at the
+   prompt is recorded in history, and a heredoc body is recorded along with
+   the command that opened it. Then hand the CLI the *path*, which is all
+   that reaches argv, and delete the file:
 
    ```bash
    aws secretsmanager put-secret-value \
      --secret-id cloud-hub-backup/source-credentials \
      --region us-west-2 \
-     --secret-string '{"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}'
+     --secret-string "file://$CREDS_FILE"
+
+   rm -f "$CREDS_FILE"
    ```
+
+   Do the `rm` now, not after the copy. The runner fetches the value from
+   Secrets Manager, never from this file.
 
 3. **Choose the snapshot month** in `YYYY-MM` form, for example `2026-08`.
    **Write it down.** If this run fails and you resume, you must use the same
@@ -2103,12 +2721,88 @@ Start a runner from the launch template:
 ```bash
 aws ec2 run-instances \
   --launch-template "LaunchTemplateId=$(cd envs/prod && tofu output -raw runner_launch_template_id)" \
+  --instance-initiated-shutdown-behavior terminate \
   --region us-west-2
 ```
 
-Wait for it to register with Systems Manager, then send the copy for each
-source bucket. Run them one at a time unless you have deliberately sized the
-instance for both:
+(`--instance-initiated-shutdown-behavior terminate` is what makes the deadman
+timer under "Don't leave the runner running" below actually terminate rather
+than merely stop. Set it here; it cannot be changed by the timer later.)
+
+> ### If this fails with "not supported in your requested Availability Zone"
+>
+> `modules/copy-runner/network.tf` sets no `availability_zone` on
+> `aws_subnet.runner`, so AWS chose one when the subnet was first created —
+> and `c7gn.4xlarge` is not offered in every us-west-2 AZ. When the two do not
+> line up, `run-instances` fails immediately with `Unsupported: Your requested
+> instance type (c7gn.4xlarge) is not supported in your requested Availability
+> Zone`.
+>
+> **This is not a runbook step to retry.** A subnet's AZ is immutable, so the
+> real fix is infrastructure work: set `availability_zone` on
+> `aws_subnet.runner` to one that does offer the type and re-apply, which
+> **replaces the subnet** and everything anchored to it (the route-table
+> association, the VPC endpoint association's effect on it, the flow log).
+> Raise it as a change, do not improvise it mid-run. To see which AZ you have
+> and which ones would work:
+>
+> ```bash
+> aws ec2 describe-instance-type-offerings \
+>   --location-type availability-zone \
+>   --filters Name=instance-type,Values=c7gn.4xlarge \
+>   --region us-west-2 \
+>   --query 'InstanceTypeOfferings[].Location' --output text
+>
+> aws ec2 describe-subnets --region us-west-2 \
+>   --filters Name=tag:Name,Values=cloud-hub-backup-runner \
+>   --query 'Subnets[0].AvailabilityZone' --output text
+> ```
+>
+> **Stopgap for a single run**, if you need to copy today: override the type
+> at launch with `--instance-type <type>` — RunInstances parameters win over
+> the launch template. It **must stay Graviton/arm64**: the AMI is the arm64
+> AL2023 alias and `user_data` installs the `linux-arm64` rclone build, so an
+> x86 type boots and then fails on `Exec format error`. Expect a longer run at
+> lower network throughput, and note that a longer run is more likely to
+> outlast the 12-hour credential window — which is survivable, because the
+> copy resumes (see below).
+
+**Wait for the instance to register with Systems Manager** before you send it
+anything — a brand-new instance ID is not yet a valid SSM target, and a
+command sent before registration does not run at all; it sits unreachable
+until SSM eventually marks it undeliverable, which wastes real clock time
+without telling you why. Poll until this returns `Online`:
+
+```bash
+aws ssm describe-instance-information \
+  --filters "Key=InstanceIds,Values=<instance-id>" \
+  --region us-west-2 \
+  --query 'InstanceInformationList[0].PingStatus' --output text
+```
+
+Once it's `Online`, send the copy — you do **not** need to separately wait for
+rclone and boto3 to finish installing. The command document's first step
+blocks on `cloud-init status --wait` and only proceeds once the instance's
+boot script has reached a final state, so a command sent the moment the
+instance registers just waits in place until setup completes. If setup
+*failed*, that same first step fails loudly with:
+
+```
+REFUSING TO RUN: cloud-init did not finish provisioning this instance
+successfully -- rclone and/or boto3 may not be installed yet. Check
+cloud-init status and retry once it reports done.
+```
+
+That message means something broke during boot (check `/var/log/cloud-init-output.log`
+on the instance via SSM Session Manager) — it does not mean you sent the
+command too early. Sending early relative to SSM registration (the poll
+above) and sending early relative to boot completion (handled by the
+document itself) are two different failure modes; only the first one is
+yours to avoid.
+
+Send the copy for each source bucket. Run them one at a time unless you have
+deliberately sized the instance for both — this repo backs up
+`reflective-persistent-prod` and `reflective-persistent-prod-large`:
 
 ```bash
 aws ssm send-command \
@@ -2118,15 +2812,72 @@ aws ssm send-command \
   --parameters 'SnapshotMonth=2026-08,SourceBucket=reflective-persistent-prod'
 ```
 
-Watch progress. rclone logs statistics every minute:
+```bash
+aws ssm send-command \
+  --document-name "$(cd envs/prod && tofu output -raw runner_ssm_document_name)" \
+  --instance-ids "<instance-id>" \
+  --region us-west-2 \
+  --parameters 'SnapshotMonth=2026-08,SourceBucket=reflective-persistent-prod-large'
+```
+
+## Watching it run
+
+rclone logs statistics every minute, but **`aws ssm get-command-invocation`
+will not show them to you.** Three documented reasons:
+
+- `StandardOutputContent` is *empty* until the invocation reaches a terminal
+  state. AWS's API reference is explicit: "If the command hasn't finished
+  running, if `ExecutionStatus` is neither Succeeded nor Failed, then this
+  string is empty." For a 12-hour copy that means it returns nothing for
+  12 hours, and then everything at once.
+- When it does return, it is capped at the **first 24,000 characters** of
+  stdout, and `StandardErrorContent` at the first **8,000** of stderr.
+- rclone logs to **stderr** by default, so the `--stats 1m` blocks land in the
+  8,000-character field — roughly the first half-hour of a twelve-hour run.
+
+There is no durable copy elsewhere, and adding one is not a runbook change.
+`aws_ssm_document` has no output-configuration attribute at all — S3 and
+CloudWatch destinations are `send-command` parameters, not document
+properties — and each needs a permission the runner does not have.
+`AmazonSSMManagedInstanceCore`, the only managed policy on
+`cloud-hub-backup-runner`, grants **no `logs:` action whatsoever**, so
+`--cloud-watch-output-config` would be accepted and then silently deliver
+nothing; `--output-s3-bucket-name` would need an `s3:PutObject` the runner
+holds only under the archive's `snapshots/*` prefix, which would file run logs
+into Deep Archive under the same 180-day minimum as the data. Both are IAM
+changes in `bootstrap/`, deliberately out of scope for this plan.
+
+**Watch it from the instance instead.** Open a shell with Session Manager
+(this needs the `session-manager-plugin` installed locally):
 
 ```bash
-aws ssm get-command-invocation \
-  --command-id "<command-id>" \
-  --instance-id "<instance-id>" \
-  --region us-west-2 \
-  --query StandardOutputContent --output text
+aws ssm start-session --target "<instance-id>" --region us-west-2
 ```
+
+SSM Agent writes each invocation's `stdout` and `stderr` to files under
+`/var/lib/amazon/ssm/`. Locate this command's, then follow it:
+
+```bash
+sudo find /var/lib/amazon/ssm -path "*<command-id>*" -name stderr
+sudo tail -f <the path that printed>
+```
+
+`stderr` is the one to watch — that is where rclone's per-minute statistics
+go. `stdout` holds only the driver's single `copying into ...` line.
+
+**Telling a stalled run from a slow one.** A healthy run appends a stats block
+every minute. If the file stops growing for several minutes, that is a stall
+rather than slowness, and it is worth checking the invocation's own status:
+
+```bash
+aws ssm list-command-invocations \
+  --command-id "<command-id>" --details --region us-west-2 \
+  --query 'CommandInvocations[0].[Status,StatusDetails]' --output text
+```
+
+If `find` turns up nothing at all, the copy never started. Check
+`sudo tail -100 /var/log/cloud-init-output.log` for a boot failure and
+`/var/log/amazon/ssm/` for the agent's own logs.
 
 ## Resuming after a failure
 
@@ -2141,7 +2892,77 @@ there, so a resumed run continues rather than restarting.
 > **Never resume into a different month.** Objects already written incur Deep
 > Archive's 180-day minimum charge whether you keep them or not. A new prefix
 > orphans everything copied so far and bills roughly six months of storage for
-> data you will not use.
+> data you will not use. Whatever `SnapshotMonth` you wrote down in step 3 is
+> the one you use for every resend, no matter how many days this takes or how
+> many times credentials expire in between.
+
+## Don't leave the runner running
+
+Set this up **when you launch**, not when you finish. At about $0.86/hour a
+forgotten runner costs roughly **$620 a month** — more than the 51 TB it
+copied costs to store — and "terminate it when you're done" is an intention,
+not a control. Nothing in this repository watches instance runtime; the
+observability module alarms on the archive bucket, not on EC2.
+
+**A deadman timer on the instance itself** is the one that survives you
+closing your laptop. Arm it as soon as the copy is running:
+
+```bash
+aws ssm send-command \
+  --document-name AWS-RunShellScript \
+  --instance-ids "<instance-id>" \
+  --region us-west-2 \
+  --parameters 'commands=["shutdown -h +1440"]'
+```
+
+1440 minutes is 24 hours — twice the expected run. Because you launched with
+`--instance-initiated-shutdown-behavior terminate`, that shutdown terminates
+the instance rather than merely stopping it, so the bill actually ends. If you
+launched without that flag it will only *stop*, which still ends the hourly
+compute charge and leaves about $1.60/month of EBS.
+
+Yes, this can kill a copy that is still running. That is the right trade: the
+copy is resumable by design, so the cost of being cut off is the compute
+already spent, while the cost of not being cut off is $620 a month. If a run
+genuinely needs longer, re-arm it deliberately rather than disarming it:
+
+```bash
+aws ssm send-command --document-name AWS-RunShellScript \
+  --instance-ids "<instance-id>" --region us-west-2 \
+  --parameters 'commands=["shutdown -c; shutdown -h +1440"]'
+```
+
+**A backstop that catches the common case** — copy finished, operator moved on
+— if you want belt and braces. A CloudWatch alarm that terminates the instance
+after three hours of idle network, which is what a finished-and-forgotten
+runner looks like:
+
+```bash
+aws cloudwatch put-metric-alarm \
+  --alarm-name cloud-hub-backup-runner-idle \
+  --namespace AWS/EC2 --metric-name NetworkOut --statistic Average \
+  --dimensions Name=InstanceId,Value="<instance-id>" \
+  --period 3600 --evaluation-periods 3 --threshold 10000000 \
+  --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
+  --alarm-actions arn:aws:automate:us-west-2:ec2:terminate \
+  --region us-west-2
+```
+
+**Create this only after you have confirmed the copy is actually moving
+bytes**, not at launch. Two details are load-bearing and both are easy to get
+wrong:
+
+- `notBreaching`, not `breaching`. A *running but idle* instance still
+  publishes `NetworkOut` datapoints — low ones — so the alarm fires on real
+  data. The metric only goes missing once the instance is already gone, which
+  is precisely when you do not want an action. Setting `breaching` instead
+  would arm a timer that can fire during boot, before any datapoint exists.
+- The threshold is bytes per datapoint, and EC2 publishes `NetworkOut` as a
+  5-minute total. 10 MB per five minutes is deep idle; a runner uploading at
+  even 1 Gbps is four orders of magnitude above it.
+
+Delete the alarm along with the instance — it is scoped to one instance ID and
+becomes dead weight the moment that ID is gone.
 
 ## When it finishes
 
@@ -2149,6 +2970,9 @@ Terminate the runner — it costs about $0.86/hour and has nothing left to do:
 
 ```bash
 aws ec2 terminate-instances --instance-ids "<instance-id>" --region us-west-2
+
+aws cloudwatch delete-alarms --alarm-names cloud-hub-backup-runner-idle \
+  --region us-west-2   # only if you created it above
 ```
 
 Verification, Object Lock retention, and cleanup of the previous snapshot are
