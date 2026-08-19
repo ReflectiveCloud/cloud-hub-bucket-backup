@@ -103,6 +103,24 @@ resource "aws_iam_role_policy_attachment" "runner_ssm" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
+# An instance profile is an IAM resource, so it lives here rather than in
+# modules/copy-runner: ci_apply holds no IAM write action, and granting
+# iam:CreateInstanceProfile would contradict the rule that bootstrap owns all
+# IAM (see the IAM read-only statement in main.tf). ci_apply already holds
+# iam:GetInstanceProfile on instance-profile/cloud-hub-backup-* so it can
+# refresh this resource in state without being able to create it.
+#
+# No `tags` argument: unlike modules/copy-runner (applied by ci_apply, whose
+# EC2/logs/SSM grants are conditioned on the Project tag), bootstrap is
+# applied directly by an administrator and none of its sibling resources in
+# this file -- aws_iam_role.runner, aws_iam_role.cleanup, aws_iam_role.flow_logs
+# -- carry a tags argument either. There is no local.tags in this root to
+# reference.
+resource "aws_iam_instance_profile" "runner" {
+  name = "cloud-hub-backup-runner"
+  role = aws_iam_role.runner.name
+}
+
 # --- cleanup: the only principal the archive bucket policy lets delete ------
 
 data "aws_iam_policy_document" "cleanup_assume" {

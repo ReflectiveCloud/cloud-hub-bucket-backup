@@ -13,6 +13,25 @@ variables {
   # 123456789012 is AWS's documentation placeholder. This repo is public and a
   # pytest guard fails the build on any other 12-digit run in a tracked file.
   flow_log_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
+
+  # Required by Task 5's compute.tf and ssm.tf, which this file's runs also
+  # plan through (every resource in the module, not just network.tf's). Not
+  # exercised by any assertion below -- just needed for the plan to succeed.
+  runner_instance_profile_arn    = "arn:aws:iam::123456789012:instance-profile/cloud-hub-backup-runner"
+  archive_bucket_name            = "example-cloud-hub-archive"
+  source_credentials_secret_name = "cloud-hub-backup/source-credentials"
+}
+
+# Task 5 added compute.tf's data "aws_ssm_parameter" "al2023_arm64", which
+# every plan in this root now evaluates, including the runs below that only
+# assert on network.tf resources. It is a genuine SSM GetParameter call, so
+# without this override every run here fails with UnrecognizedClientException
+# instead of the assertions actually being exercised.
+override_data {
+  target = data.aws_ssm_parameter.al2023_arm64
+  values = {
+    value = "ami-000000000000000ff"
+  }
 }
 
 run "s3_gateway_endpoint_exists_and_is_routed" {

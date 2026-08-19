@@ -1334,14 +1334,13 @@ resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
 #     the design it describes. Listed here so the next reader finds it rather
 #     than concluding a role went missing.
 #
-# ALSO PENDING, AND NOT A ROLE: aws_iam_instance_profile.runner, which Task 5
-# of the snapshot-copy-lane plan declares inside modules/copy-runner. An
-# instance profile is an IAM resource, so ci_apply cannot create it either --
-# iam:CreateInstanceProfile and iam:AddRoleToInstanceProfile are both absent by
-# the same design that removed every other IAM write. It has to move here,
-# beside cloud-hub-backup-runner whose role it wraps, or Task 5's apply fails
-# the same way a role declared in a module would. Recorded during the flow-log
-# work; not fixed here, because Task 5's files do not exist yet.
+# NOT A ROLE, AND NO LONGER PENDING: aws_iam_instance_profile.runner, declared
+# in operational-roles.tf beside cloud-hub-backup-runner whose role it wraps.
+# An instance profile is an IAM resource, so ci_apply cannot create it either
+# -- iam:CreateInstanceProfile and iam:AddRoleToInstanceProfile are both absent
+# by the same design that removed every other IAM write. Task 5 of the
+# snapshot-copy-lane plan added it here and passes its ARN into
+# modules/copy-runner as runner_instance_profile_arn.
 #
 # The permission sets of roles 4-5 are deliberately NOT guessed at here: they
 # follow from the batch-copy and orchestration design that a later plan

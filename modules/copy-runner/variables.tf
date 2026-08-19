@@ -56,3 +56,32 @@ variable "flow_log_role_arn" {
     error_message = "flow_log_role_arn must be a full IAM role ARN, arn:aws:iam::<12-digit-account>:role/<name>. An empty value here usually means the variable that feeds it is unset in GitHub Actions -- an unset vars.* expands to \"\", which overrides rather than falls back."
   }
 }
+
+variable "runner_instance_profile_arn" {
+  type        = string
+  description = <<-EOT
+    ARN of the instance profile created in bootstrap. An instance profile is an
+    IAM resource, so ci_apply cannot create it -- it can only read it.
+  EOT
+}
+
+variable "archive_bucket_name" {
+  type        = string
+  description = "Destination bucket for snapshots."
+}
+
+variable "source_credentials_secret_name" {
+  type        = string
+  description = "Secrets Manager secret the runner reads the 2i2c credentials from."
+  default     = "cloud-hub-backup/source-credentials"
+}
+
+variable "instance_type" {
+  type        = string
+  description = <<-EOT
+    Runner instance type. The default gives 30 Gbps of network baseline for
+    about $0.86/hour: at ~10 Gbps sustained, 51 TB takes roughly 12 hours for
+    about $10 of compute, inside a 12-hour credential window.
+  EOT
+  default     = "c7gn.4xlarge"
+}

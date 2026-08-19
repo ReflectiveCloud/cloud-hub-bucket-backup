@@ -28,6 +28,16 @@ output "runner_role_arn" {
   description = "Instance role for the copy runner. Passed to the copy-runner module."
 }
 
+output "runner_instance_profile_arn" {
+  value       = aws_iam_instance_profile.runner.arn
+  description = <<-EOT
+    Instance profile wrapping the runner role. Passed to the copy-runner
+    module as runner_instance_profile_arn: an instance profile is an IAM
+    resource, so ci_apply cannot create it -- it can only read it (see
+    iam:GetInstanceProfile in main.tf's IAM read-only statement).
+  EOT
+}
+
 output "cleanup_role_arn" {
   value       = aws_iam_role.cleanup.arn
   description = <<-EOT

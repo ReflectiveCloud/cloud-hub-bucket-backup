@@ -126,6 +126,24 @@ run "flow_log_role_can_only_write_this_project_s_log_streams" {
   }
 }
 
+# Task 5 of the snapshot-copy-lane plan: the instance profile has to live
+# here, beside the role it wraps, because ci_apply holds no IAM write action
+# and iam:CreateInstanceProfile would reopen the escalation path that removing
+# every other IAM write closed. modules/copy-runner only ever reads its ARN.
+run "runner_instance_profile_wraps_the_runner_role" {
+  command = plan
+
+  assert {
+    condition     = aws_iam_instance_profile.runner.name == "cloud-hub-backup-runner"
+    error_message = "the instance profile name must stay cloud-hub-backup-runner: ci_apply's iam:GetInstanceProfile grant and the ARN modules/copy-runner is handed both depend on it"
+  }
+
+  assert {
+    condition     = aws_iam_instance_profile.runner.role == aws_iam_role.runner.name
+    error_message = "the instance profile must wrap the runner role, not some other role"
+  }
+}
+
 run "cleanup_can_delete_versions_and_nothing_else" {
   command = plan
 
