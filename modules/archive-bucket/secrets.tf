@@ -5,14 +5,23 @@
 # OpenTofu records resource attributes in state. Creating a version through
 # OpenTofu would write 2i2c's credentials into the state file, which lives in
 # a bucket shared across projects. Instead the operator writes the value
-# out-of-band immediately before each run:
+# out-of-band immediately before each run, via a short-lived file:
 #
+#   umask 077
+#   CREDS_FILE="$(mktemp)"
+#   "${EDITOR:-vi}" "$CREDS_FILE"      # paste the three values in the editor
 #   aws secretsmanager put-secret-value \
 #     --secret-id cloud-hub-backup/source-credentials \
-#     --secret-string "$(cat <<'JSON'
-#   {"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}
-#   JSON
-#   )"
+#     --secret-string "file://$CREDS_FILE"
+#   rm -f "$CREDS_FILE"
+#
+# NOT via --secret-string '{...}' and NOT via a heredoc, which is what this
+# comment used to show. Both leak a third party's LIVE session token: argument
+# vectors are world-readable in `ps` while the command runs, and everything
+# typed at the prompt -- heredoc bodies included -- is appended to the shell
+# history file, where it outlives the credential by months. Passing the path
+# means only the path reaches argv. docs/runbook-snapshot.md carries the same
+# procedure with the reasoning spelled out.
 #
 # OpenTofu never sees the value, so it never enters state.
 #

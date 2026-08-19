@@ -67,6 +67,32 @@ def rclone_argv(
         "--size-only",
         "--s3-storage-class",
         "DEEP_ARCHIVE",
+        # WITHOUT THIS FLAG EVERY OBJECT FAILS, one HTTP round trip after it
+        # uploaded successfully. rclone HEADs each object it has just written
+        # to confirm the PUT landed with the size and metadata it sent, and
+        # HeadObject authorises as s3:GetObject -- which the runner role
+        # deliberately does not have. bootstrap/operational-roles.tf grants it
+        # PutObject, AbortMultipartUpload and ListMultipartUploadParts and
+        # nothing that reads an object back.
+        #
+        # DO NOT DELETE THIS TO "RESTORE THE INTEGRITY CHECK". Making the HEAD
+        # succeed means granting the runner s3:GetObject on the archive, which
+        # dismantles the read-blind posture that IAM policy and
+        # modules/copy-runner/tests/compute.tftest.hcl were both written to
+        # enforce. Reading back what landed belongs to the verification plan,
+        # running as a different principal. If you believe this flag has to
+        # go, the change is an IAM design decision, not a one-line edit here.
+        #
+        # What is actually given up, per rclone's own help text for the flag:
+        # for a source of known length -- every S3 object -- rclone builds the
+        # object's metadata from the PUT response rather than re-reading it,
+        # and "setting this flag increases the chance for undetected upload
+        # failures, in particular an incorrect size", though "in practice the
+        # chance ... is very small even with this flag". The multipart ETag
+        # comparison is NOT lost: that ETag arrives on the
+        # CompleteMultipartUpload response, so a corrupted multipart upload is
+        # still caught. Only the single-part re-read goes away.
+        "--s3-no-head",
         "--transfers",
         str(transfers),
         "--checkers",

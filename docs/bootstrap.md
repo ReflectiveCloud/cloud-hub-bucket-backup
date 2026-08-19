@@ -24,8 +24,57 @@ aws s3api put-bucket-versioning \
 
 ## 2. Apply the bootstrap module
 
-Creates the GitHub OIDC provider, the two CI roles, and — with
-`enable_chatbot=true` — the AWS Chatbot service role.
+Creates the GitHub OIDC provider and **every IAM object this project has**,
+because `ci_apply` holds no IAM write action at all — a role or instance
+profile declared in a CI-applied module fails at apply time with
+`AccessDenied` on `iam:CreateRole`. Specifically:
+
+| Resource | Purpose |
+| --- | --- |
+| `aws_iam_openid_connect_provider.github` | Trusted by both CI roles |
+| `cloud-hub-backup-ci-plan` | Read-only role for pull-request builds |
+| `cloud-hub-backup-ci-apply` | Apply role, assumable only from the `prod` environment |
+| `cloud-hub-backup-chatbot` | AWS Chatbot service role — only with `enable_chatbot=true` |
+| `cloud-hub-backup-runner` | EC2 instance role for the copy runner |
+| `cloud-hub-backup-runner` (instance profile) | Wraps the runner role; the launch template references it by ARN |
+| `cloud-hub-backup-cleanup` | The only principal the archive bucket policy permits to delete a version |
+| `cloud-hub-backup-flow-logs` | Assumed by VPC Flow Logs to write the runner VPC's records |
+
+> ### Re-apply bootstrap before `envs/prod`, every time an operational role is added
+>
+> The last four rows above did not exist when this project's first
+> `envs/prod` apply ran. They arrived with the copy runner, and more will
+> arrive with the verification and cleanup pipeline.
+>
+> **`envs/prod` constructs these ARNs from `account_id` rather than reading
+> them**, deliberately — the two roots do not share state, and an IAM ARN in a
+> policy or a launch template does not require the principal to exist at plan
+> time. The cost of that choice is that a missing role is invisible until
+> apply. `envs/prod` plans perfectly clean against a bootstrap that predates
+> the role, then fails partway through the apply, after other resources have
+> already been created.
+>
+> **What the failure looks like**, so it is recognisable rather than
+> mysterious:
+>
+> - Missing instance profile → the launch template fails with
+>   `InvalidParameterValue` / `Invalid IAM Instance Profile ARN`, naming
+>   `arn:aws:iam::<account>:instance-profile/cloud-hub-backup-runner`.
+> - Missing `cloud-hub-backup-flow-logs` → `aws_flow_log.runner` fails with an
+>   invalid `DeliverLogsPermissionArn`, or the flow log is created and its
+>   `DeliverLogsStatus` silently reads `FAILED` — a *successful* apply that
+>   produces no audit trail.
+> - Missing `cloud-hub-backup-cleanup` → the archive bucket policy still
+>   applies (S3 accepts an ARN for a principal that does not exist yet), so
+>   nothing fails here at all; the gap only shows up later, when the only
+>   principal permitted to delete a version cannot be assumed.
+>
+> None of these is caught by `tofu plan`, `tofu validate` or any test in this
+> repository. The rule that prevents them is procedural: **after pulling a
+> change that touches `bootstrap/operational-roles.tf`, re-apply `bootstrap`
+> as an administrator before running step 5.** Re-applying when nothing has
+> changed is a no-op, so doing it every time is cheap and doing it never is
+> what breaks.
 
 > **`archive_bucket_name` must be identical in three places: here, in
 > `envs/prod/terraform.tfvars` (step 5), and in the `ARCHIVE_BUCKET_NAME`
@@ -51,13 +100,19 @@ tofu apply \
   -var 'enable_chatbot=true'
 ```
 
-Record the two CI role ARNs from the output.
+Record the two CI role ARNs from the output — `ci_plan_role_arn` and
+`ci_apply_role_arn` are the two step 3 asks for. The other outputs
+(`runner_role_arn`, `runner_instance_profile_arn`, `cleanup_role_arn`,
+`flow_log_role_arn`) are there so you can confirm each ARN matches what
+`envs/prod/main.tf` constructs; nothing consumes them across roots.
 
 > **`bootstrap/` has no `backend.tf`, so its state is a local file on whichever
 > machine you just ran this on.** That file — `bootstrap/terraform.tfstate` —
 > is unversioned, unlocked, and gitignored, and it is the only record of the
-> GitHub OIDC provider and every IAM role bootstrap owns (three today; five
-> once the operational roles in `main.tf`'s TODO block arrive). `envs/prod`
+> GitHub OIDC provider and every IAM object bootstrap owns — six roles and one
+> instance profile today, per the table above, with two more roles pending in
+> `main.tf`'s TODO block (`cloud-hub-backup-batch-operations` and
+> `cloud-hub-backup-step-functions`, both waiting on a caller). `envs/prod`
 > uses the shared S3 backend; this root deliberately does not, because it is
 > what creates the credentials that reach that backend.
 >
@@ -82,11 +137,24 @@ Record the two CI role ARNs from the output.
 >   cloud-hub-backup-ci-plan/arn:aws:iam::aws:policy/ReadOnlyAccess
 > tofu import 'aws_iam_role_policy_attachment.chatbot_readonly[0]' \
 >   cloud-hub-backup-chatbot/arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+> tofu import aws_iam_role.runner   cloud-hub-backup-runner
+> tofu import aws_iam_role.cleanup  cloud-hub-backup-cleanup
+> tofu import aws_iam_role.flow_logs cloud-hub-backup-flow-logs
+> tofu import aws_iam_role_policy.runner    cloud-hub-backup-runner:snapshot-copy
+> tofu import aws_iam_role_policy.cleanup   cloud-hub-backup-cleanup:delete-expired-snapshots
+> tofu import aws_iam_role_policy.flow_logs cloud-hub-backup-flow-logs:deliver-flow-logs
+> tofu import aws_iam_role_policy_attachment.runner_ssm \
+>   cloud-hub-backup-runner/arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+> tofu import aws_iam_instance_profile.runner cloud-hub-backup-runner
 > ```
 >
 > Pass the same `-var` flags as the apply above, and drop the two
 > `chatbot` lines if you applied with `enable_chatbot=false`. Then `tofu plan`
 > should report no changes.
+>
+> Keep this list in step with `bootstrap/operational-roles.tf`: it is written
+> out by hand, and a role added there but not here turns a recovery into an
+> `EntityAlreadyExists` on exactly the resource nobody remembered.
 >
 > 2. **Delete and re-create.** Deleting the OIDC provider first is what
 > matters — it is the one resource that cannot be replaced while a duplicate
@@ -209,6 +277,13 @@ Set `archive_bucket_name` in `terraform.tfvars` to the same value passed to
 bootstrap in step 2 and set as `ARCHIVE_BUCKET_NAME` in step 3 (see the notes
 there).
 
+**Step 2 must be applied — or re-applied — first.** `envs/prod` references
+four objects bootstrap owns (the runner instance profile, and the runner,
+cleanup and flow-log roles) by an ARN it *constructs* from `account_id`, so a
+bootstrap that is missing any of them still lets this root plan cleanly and
+then fails mid-apply. See the re-apply box in step 2 for what each failure
+looks like.
+
 > ### This apply is irreversible. Read this before running it.
 >
 > Step 4's warning is about a *recoverable* Chatbot problem. This one is not
@@ -262,3 +337,15 @@ tofu apply
 
 Confirm the SNS subscription email that AWS sends, or no alarms will reach
 you.
+
+## 6. Take a snapshot
+
+Bootstrap is finished; nothing above copies any data. Taking a snapshot is a
+separate, human-driven procedure — 2i2c issues temporary credentials that no
+scheduled job can hold — and it is written up in
+**[docs/runbook-snapshot.md](runbook-snapshot.md)**.
+
+Read its opening before you start it: the first object that lands commits
+roughly $300 of Deep Archive minimum-duration charge that deleting does not
+refund, and launching the runner needs the same administrator identity you
+used here, not CI credentials.

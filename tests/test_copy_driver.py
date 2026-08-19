@@ -65,6 +65,27 @@ def test_argv_sets_deep_archive_storage_class():
     assert argv[argv.index("--s3-storage-class") + 1] == "DEEP_ARCHIVE"
 
 
+def test_argv_disables_the_post_upload_head_request():
+    """Without --s3-no-head the copy fails on EVERY object, one round trip
+    after each successful upload.
+
+    rclone HEADs each object it has just written to confirm the PUT landed,
+    and HeadObject authorises as s3:GetObject. The runner role has no
+    s3:GetObject at all -- bootstrap/operational-roles.tf grants PutObject,
+    AbortMultipartUpload and ListMultipartUploadParts and nothing that reads
+    -- and modules/copy-runner/tests/compute.tftest.hcl treats that absence as
+    a security property.
+
+    So this assertion is one half of a pair that must move together. Deleting
+    the flag to get rclone's integrity check back requires granting the runner
+    read access to the archive, which is an IAM design decision that undoes
+    the read-blind posture on purpose -- not a one-line edit to the driver.
+    Reading back what landed belongs to the verification plan, running as a
+    different principal.
+    """
+    assert "--s3-no-head" in rclone_argv("s", "a", "2026-08", "/tmp/c")
+
+
 def test_argv_never_deletes_at_the_destination():
     """`rclone copy` never deletes; `rclone sync` does. Using sync here could
     remove a prior snapshot. Guard against anyone 'improving' it."""

@@ -4,11 +4,40 @@ A snapshot copies both source buckets into the archive under one dated
 prefix. It is started by a person, because 2i2c issues temporary credentials
 that no scheduled job can hold.
 
-Budget half a day of elapsed time and about $10 of compute. Nothing here is
-irreversible except the eventual Object Lock retention, which a later plan
-applies only after verification.
+> ## What this run commits you to, before you run anything
+>
+> **The first object that lands starts a 180-day charge that nothing cancels.**
+> Deep Archive bills a 180-day minimum storage duration *per object*: deleting
+> an object sooner does not refund the remainder, it bills it immediately. At
+> us-west-2 list price (~$0.00099 per GB-month), 51 TB is about **$52 a month
+> — so roughly $300 committed the moment the copy starts writing**, whether
+> the run finishes, whether the data turns out to be correct, and whether you
+> delete it ten minutes later. Deep Archive also bills a per-object metadata
+> overhead, so a very large object count pushes this figure up rather than
+> down.
+>
+> That is the decision, and it is made *before* you send the first command,
+> not at the end. Be sure of the source buckets and the snapshot month first.
+>
+> The rest is cheap or reversible: about **$10 of compute** for a ~12-hour run
+> on a runner you terminate afterwards, and **no Object Lock retention is
+> applied by this runbook** — a later plan does that, and only after
+> verification. Until then the objects are deletable (by the cleanup role) and
+> the only thing you cannot undo is the money.
 
 ## Before you start
+
+**Use an administrator identity. CI credentials cannot run this runbook.**
+Every AWS command below is outside `ci_apply`'s permissions, on purpose.
+`ec2:RunInstances` is deliberately absent — `bootstrap/main.tf` says why:
+granting it would complete the create-a-role / pass-it / run-something-with-it
+triad that this project's IAM design exists to break. `ssm:SendCommand` and
+`ec2:TerminateInstances` are absent for the same reason, and
+`secretsmanager:PutSecretValue` because a third party's credentials must never
+be something CI can write. CI *builds and manages* the launch template and the
+SSM document; **using** them is an administrator action. If something here
+returns `AccessDenied`, check which identity you are holding before you change
+any policy.
 
 1. **Get fresh credentials from 2i2c.** Ask for all three parts — access key
    id, secret access key, **and session token**. Temporary credentials are
@@ -17,14 +46,46 @@ applies only after verification.
    ceiling, but the issuer may grant less.
 
 2. **Write them into Secrets Manager.** They never pass through OpenTofu, so
-   this is out-of-band and deliberate:
+   this is out-of-band and deliberate.
+
+   **Do not pass them as `--secret-string '{...}'`.** A command's arguments
+   are world-readable in `ps` for as long as it runs, and the whole line is
+   appended to your shell history file, where a third party's live session
+   token then sits in plaintext long after it expires. Go through a
+   short-lived file instead:
+
+   ```bash
+   umask 077                     # so the file is created 0600, not 0644
+   CREDS_FILE="$(mktemp)"
+   ```
+
+   Now open `$CREDS_FILE` in an editor and paste this shape into it, filling
+   in the three values 2i2c gave you:
+
+   ```json
+   {"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}
+   ```
+
+   ```bash
+   "${EDITOR:-vi}" "$CREDS_FILE"
+   ```
+
+   Use an editor rather than `echo` or a heredoc: anything you type at the
+   prompt is recorded in history, and a heredoc body is recorded along with
+   the command that opened it. Then hand the CLI the *path*, which is all
+   that reaches argv, and delete the file:
 
    ```bash
    aws secretsmanager put-secret-value \
      --secret-id cloud-hub-backup/source-credentials \
      --region us-west-2 \
-     --secret-string '{"aws_access_key_id":"...","aws_secret_access_key":"...","aws_session_token":"..."}'
+     --secret-string "file://$CREDS_FILE"
+
+   rm -f "$CREDS_FILE"
    ```
+
+   Do the `rm` now, not after the copy. The runner fetches the value from
+   Secrets Manager, never from this file.
 
 3. **Choose the snapshot month** in `YYYY-MM` form, for example `2026-08`.
    **Write it down.** If this run fails and you resume, you must use the same
@@ -37,8 +98,51 @@ Start a runner from the launch template:
 ```bash
 aws ec2 run-instances \
   --launch-template "LaunchTemplateId=$(cd envs/prod && tofu output -raw runner_launch_template_id)" \
+  --instance-initiated-shutdown-behavior terminate \
   --region us-west-2
 ```
+
+(`--instance-initiated-shutdown-behavior terminate` is what makes the deadman
+timer under "Don't leave the runner running" below actually terminate rather
+than merely stop. Set it here; it cannot be changed by the timer later.)
+
+> ### If this fails with "not supported in your requested Availability Zone"
+>
+> `modules/copy-runner/network.tf` sets no `availability_zone` on
+> `aws_subnet.runner`, so AWS chose one when the subnet was first created —
+> and `c7gn.4xlarge` is not offered in every us-west-2 AZ. When the two do not
+> line up, `run-instances` fails immediately with `Unsupported: Your requested
+> instance type (c7gn.4xlarge) is not supported in your requested Availability
+> Zone`.
+>
+> **This is not a runbook step to retry.** A subnet's AZ is immutable, so the
+> real fix is infrastructure work: set `availability_zone` on
+> `aws_subnet.runner` to one that does offer the type and re-apply, which
+> **replaces the subnet** and everything anchored to it (the route-table
+> association, the VPC endpoint association's effect on it, the flow log).
+> Raise it as a change, do not improvise it mid-run. To see which AZ you have
+> and which ones would work:
+>
+> ```bash
+> aws ec2 describe-instance-type-offerings \
+>   --location-type availability-zone \
+>   --filters Name=instance-type,Values=c7gn.4xlarge \
+>   --region us-west-2 \
+>   --query 'InstanceTypeOfferings[].Location' --output text
+>
+> aws ec2 describe-subnets --region us-west-2 \
+>   --filters Name=tag:Name,Values=cloud-hub-backup-runner \
+>   --query 'Subnets[0].AvailabilityZone' --output text
+> ```
+>
+> **Stopgap for a single run**, if you need to copy today: override the type
+> at launch with `--instance-type <type>` — RunInstances parameters win over
+> the launch template. It **must stay Graviton/arm64**: the AMI is the arm64
+> AL2023 alias and `user_data` installs the `linux-arm64` rclone build, so an
+> x86 type boots and then fails on `Exec format error`. Expect a longer run at
+> lower network throughput, and note that a longer run is more likely to
+> outlast the 12-hour credential window — which is survivable, because the
+> copy resumes (see below).
 
 **Wait for the instance to register with Systems Manager** before you send it
 anything — a brand-new instance ID is not yet a valid SSM target, and a
@@ -93,15 +197,64 @@ aws ssm send-command \
   --parameters 'SnapshotMonth=2026-08,SourceBucket=reflective-persistent-prod-large'
 ```
 
-Watch progress. rclone logs statistics every minute:
+## Watching it run
+
+rclone logs statistics every minute, but **`aws ssm get-command-invocation`
+will not show them to you.** Three documented reasons:
+
+- `StandardOutputContent` is *empty* until the invocation reaches a terminal
+  state. AWS's API reference is explicit: "If the command hasn't finished
+  running, if `ExecutionStatus` is neither Succeeded nor Failed, then this
+  string is empty." For a 12-hour copy that means it returns nothing for
+  12 hours, and then everything at once.
+- When it does return, it is capped at the **first 24,000 characters** of
+  stdout, and `StandardErrorContent` at the first **8,000** of stderr.
+- rclone logs to **stderr** by default, so the `--stats 1m` blocks land in the
+  8,000-character field — roughly the first half-hour of a twelve-hour run.
+
+There is no durable copy elsewhere, and adding one is not a runbook change.
+`aws_ssm_document` has no output-configuration attribute at all — S3 and
+CloudWatch destinations are `send-command` parameters, not document
+properties — and each needs a permission the runner does not have.
+`AmazonSSMManagedInstanceCore`, the only managed policy on
+`cloud-hub-backup-runner`, grants **no `logs:` action whatsoever**, so
+`--cloud-watch-output-config` would be accepted and then silently deliver
+nothing; `--output-s3-bucket-name` would need an `s3:PutObject` the runner
+holds only under the archive's `snapshots/*` prefix, which would file run logs
+into Deep Archive under the same 180-day minimum as the data. Both are IAM
+changes in `bootstrap/`, deliberately out of scope for this plan.
+
+**Watch it from the instance instead.** Open a shell with Session Manager
+(this needs the `session-manager-plugin` installed locally):
 
 ```bash
-aws ssm get-command-invocation \
-  --command-id "<command-id>" \
-  --instance-id "<instance-id>" \
-  --region us-west-2 \
-  --query StandardOutputContent --output text
+aws ssm start-session --target "<instance-id>" --region us-west-2
 ```
+
+SSM Agent writes each invocation's `stdout` and `stderr` to files under
+`/var/lib/amazon/ssm/`. Locate this command's, then follow it:
+
+```bash
+sudo find /var/lib/amazon/ssm -path "*<command-id>*" -name stderr
+sudo tail -f <the path that printed>
+```
+
+`stderr` is the one to watch — that is where rclone's per-minute statistics
+go. `stdout` holds only the driver's single `copying into ...` line.
+
+**Telling a stalled run from a slow one.** A healthy run appends a stats block
+every minute. If the file stops growing for several minutes, that is a stall
+rather than slowness, and it is worth checking the invocation's own status:
+
+```bash
+aws ssm list-command-invocations \
+  --command-id "<command-id>" --details --region us-west-2 \
+  --query 'CommandInvocations[0].[Status,StatusDetails]' --output text
+```
+
+If `find` turns up nothing at all, the copy never started. Check
+`sudo tail -100 /var/log/cloud-init-output.log` for a boot failure and
+`/var/log/amazon/ssm/` for the agent's own logs.
 
 ## Resuming after a failure
 
@@ -120,12 +273,83 @@ there, so a resumed run continues rather than restarting.
 > the one you use for every resend, no matter how many days this takes or how
 > many times credentials expire in between.
 
+## Don't leave the runner running
+
+Set this up **when you launch**, not when you finish. At about $0.86/hour a
+forgotten runner costs roughly **$620 a month** — more than the 51 TB it
+copied costs to store — and "terminate it when you're done" is an intention,
+not a control. Nothing in this repository watches instance runtime; the
+observability module alarms on the archive bucket, not on EC2.
+
+**A deadman timer on the instance itself** is the one that survives you
+closing your laptop. Arm it as soon as the copy is running:
+
+```bash
+aws ssm send-command \
+  --document-name AWS-RunShellScript \
+  --instance-ids "<instance-id>" \
+  --region us-west-2 \
+  --parameters 'commands=["shutdown -h +1440"]'
+```
+
+1440 minutes is 24 hours — twice the expected run. Because you launched with
+`--instance-initiated-shutdown-behavior terminate`, that shutdown terminates
+the instance rather than merely stopping it, so the bill actually ends. If you
+launched without that flag it will only *stop*, which still ends the hourly
+compute charge and leaves about $1.60/month of EBS.
+
+Yes, this can kill a copy that is still running. That is the right trade: the
+copy is resumable by design, so the cost of being cut off is the compute
+already spent, while the cost of not being cut off is $620 a month. If a run
+genuinely needs longer, re-arm it deliberately rather than disarming it:
+
+```bash
+aws ssm send-command --document-name AWS-RunShellScript \
+  --instance-ids "<instance-id>" --region us-west-2 \
+  --parameters 'commands=["shutdown -c; shutdown -h +1440"]'
+```
+
+**A backstop that catches the common case** — copy finished, operator moved on
+— if you want belt and braces. A CloudWatch alarm that terminates the instance
+after three hours of idle network, which is what a finished-and-forgotten
+runner looks like:
+
+```bash
+aws cloudwatch put-metric-alarm \
+  --alarm-name cloud-hub-backup-runner-idle \
+  --namespace AWS/EC2 --metric-name NetworkOut --statistic Average \
+  --dimensions Name=InstanceId,Value="<instance-id>" \
+  --period 3600 --evaluation-periods 3 --threshold 10000000 \
+  --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
+  --alarm-actions arn:aws:automate:us-west-2:ec2:terminate \
+  --region us-west-2
+```
+
+**Create this only after you have confirmed the copy is actually moving
+bytes**, not at launch. Two details are load-bearing and both are easy to get
+wrong:
+
+- `notBreaching`, not `breaching`. A *running but idle* instance still
+  publishes `NetworkOut` datapoints — low ones — so the alarm fires on real
+  data. The metric only goes missing once the instance is already gone, which
+  is precisely when you do not want an action. Setting `breaching` instead
+  would arm a timer that can fire during boot, before any datapoint exists.
+- The threshold is bytes per datapoint, and EC2 publishes `NetworkOut` as a
+  5-minute total. 10 MB per five minutes is deep idle; a runner uploading at
+  even 1 Gbps is four orders of magnitude above it.
+
+Delete the alarm along with the instance — it is scoped to one instance ID and
+becomes dead weight the moment that ID is gone.
+
 ## When it finishes
 
 Terminate the runner — it costs about $0.86/hour and has nothing left to do:
 
 ```bash
 aws ec2 terminate-instances --instance-ids "<instance-id>" --region us-west-2
+
+aws cloudwatch delete-alarms --alarm-names cloud-hub-backup-runner-idle \
+  --region us-west-2   # only if you created it above
 ```
 
 Verification, Object Lock retention, and cleanup of the previous snapshot are
