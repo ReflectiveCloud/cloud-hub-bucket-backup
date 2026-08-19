@@ -687,7 +687,7 @@ resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
 }
 
 # ============================================================================
-# The operational roles belong HERE, in bootstrap. 1 of 5 done, 4 TODO.
+# The operational roles belong HERE, in bootstrap. 3 of 5 done, 2 TODO.
 # ============================================================================
 #
 # ci_apply no longer holds iam:CreateRole, iam:PutRolePolicy,
@@ -709,30 +709,38 @@ resource "aws_iam_role_policy_attachment" "chatbot_readonly" {
 #                                            Slack alert delivery
 #                                            (iam:PassedToService
 #                                            chatbot.amazonaws.com). Gated on
-#                                            var.enable_chatbot. This plan
-#                                            needs it; the four below do not
-#                                            exist yet.
-#   2. cloud-hub-backup-runner            -- EC2 instance role for the
-#                                            copy/verify runner
+#                                            var.enable_chatbot.
+#   2. cloud-hub-backup-runner            -- IMPLEMENTED in
+#                                            operational-roles.tf, not
+#                                            pending. EC2 instance role for
+#                                            the copy/verify runner
 #                                            (iam:PassedToService ec2.amazonaws.com)
-#   3. cloud-hub-backup-cleanup           -- tears down runner resources and
-#                                            expired multipart uploads after a
-#                                            run
-#   4. cloud-hub-backup-batch-operations  -- S3 Batch Operations job role
-#                                            (iam:PassedToService
-#                                            batchoperations.s3.amazonaws.com)
-#   5. cloud-hub-backup-step-functions    -- Step Functions state machine
-#                                            execution role
-#                                            (iam:PassedToService states.amazonaws.com)
+#   3. cloud-hub-backup-cleanup           -- IMPLEMENTED in
+#                                            operational-roles.tf, not
+#                                            pending. The only principal the
+#                                            archive bucket policy permits to
+#                                            delete an object version
+#   4. cloud-hub-backup-batch-operations  -- PENDING. S3 Batch Operations job
+#                                            role (iam:PassedToService
+#                                            batchoperations.s3.amazonaws.com).
+#                                            Belongs to the plan that first
+#                                            uses S3 Batch Operations -- it has
+#                                            no caller yet.
+#   5. cloud-hub-backup-step-functions    -- PENDING. Step Functions state
+#                                            machine execution role
+#                                            (iam:PassedToService states.amazonaws.com).
+#                                            Belongs to the plan that first
+#                                            drives the copy/verify pipeline
+#                                            with a state machine -- it has no
+#                                            caller yet.
 #
-# TODO (next plan): roles 2-5.
+# TODO (next plan): roles 4-5.
 #
-# The permission sets of roles 2-5 are deliberately NOT guessed at here: they
-# follow from the copy/verify design that the next plan specifies, and
-# inventing them now
-# would bake in speculation that later has to be unpicked. When they are
-# added, ci_apply will also need the matching invoke actions
-# (ec2:RunInstances, states:StartExecution, s3control:CreateJob) -- those are
+# The permission sets of roles 4-5 are deliberately NOT guessed at here: they
+# follow from the batch-copy and orchestration design that a later plan
+# specifies, and inventing them now would bake in speculation that later has
+# to be unpicked. When they are added, ci_apply will also need the matching
+# invoke actions (states:StartExecution, s3control:CreateJob) -- those are
 # safe to grant precisely because the roles being passed are authored here and
 # CI cannot rewrite them.
 # ============================================================================

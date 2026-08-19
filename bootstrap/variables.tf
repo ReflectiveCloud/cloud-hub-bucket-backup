@@ -74,3 +74,14 @@ variable "enable_chatbot" {
   EOT
   default     = false
 }
+
+variable "source_credentials_secret_name" {
+  type        = string
+  description = <<-EOT
+    Name of the Secrets Manager secret holding the 2i2c read credentials. The
+    runner role is granted read on exactly this secret. Must match the value
+    created by the archive-bucket module, which is
+    cloud-hub-backup/source-credentials.
+  EOT
+  default     = "cloud-hub-backup/source-credentials"
+}

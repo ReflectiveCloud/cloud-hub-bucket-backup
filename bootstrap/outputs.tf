@@ -22,3 +22,17 @@ output "chatbot_role_arn" {
     confirm the two agree after applying bootstrap.
   EOT
 }
+
+output "runner_role_arn" {
+  value       = aws_iam_role.runner.arn
+  description = "Instance role for the copy runner. Passed to the copy-runner module."
+}
+
+output "cleanup_role_arn" {
+  value       = aws_iam_role.cleanup.arn
+  description = <<-EOT
+    The only principal the archive bucket policy permits to delete object
+    versions. envs/prod constructs this same ARN from the account ID rather
+    than reading it here, because the two roots do not share state.
+  EOT
+}
