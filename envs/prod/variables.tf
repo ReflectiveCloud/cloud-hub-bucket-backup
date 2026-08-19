@@ -54,3 +54,9 @@ variable "slack_channel_id" {
   description = "Slack channel ID, or empty to skip Chatbot."
   default     = ""
 }
+
+variable "runner_instance_type" {
+  type        = string
+  description = "Copy runner instance type. The default sustains ~30 Gbps for about $0.86/hour."
+  default     = "c7gn.4xlarge"
+}

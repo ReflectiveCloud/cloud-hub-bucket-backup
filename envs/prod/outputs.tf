@@ -17,3 +17,13 @@ output "alert_topic_arn" {
   value       = module.observability.alert_topic_arn
   description = "Topic for alarms and workflow failures."
 }
+
+output "runner_launch_template_id" {
+  value       = module.copy_runner.launch_template_id
+  description = "Launch template the operator starts the copy runner from."
+}
+
+output "runner_ssm_document_name" {
+  value       = module.copy_runner.ssm_document_name
+  description = "SSM document that runs one snapshot copy."
+}

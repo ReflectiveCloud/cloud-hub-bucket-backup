@@ -68,3 +68,25 @@ module "observability" {
   slack_channel_id   = var.slack_channel_id
   chatbot_role_arn   = local.chatbot_role_arn
 }
+
+locals {
+  # Constructed, not read: bootstrap/ and envs/prod do not share state, and an
+  # IAM ARN does not need the principal to exist at plan time. Same pattern as
+  # cleanup_role_arn above. Names confirmed against the resources bootstrap/
+  # operational-roles.tf actually creates: aws_iam_instance_profile.runner
+  # ("cloud-hub-backup-runner") and aws_iam_role.flow_logs
+  # ("cloud-hub-backup-flow-logs").
+  runner_instance_profile_arn = "arn:aws:iam::${var.account_id}:instance-profile/cloud-hub-backup-runner"
+  flow_log_role_arn           = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-flow-logs"
+}
+
+module "copy_runner" {
+  source = "../../modules/copy-runner"
+
+  aws_region                     = var.aws_region
+  runner_instance_profile_arn    = local.runner_instance_profile_arn
+  flow_log_role_arn              = local.flow_log_role_arn
+  archive_bucket_name            = var.archive_bucket_name
+  source_credentials_secret_name = module.archive_bucket.source_credentials_secret_name
+  instance_type                  = var.runner_instance_type
+}
