@@ -107,7 +107,7 @@ run "runner_can_write_snapshots_but_not_delete_them" {
   # The runner writes; only the cleanup role may delete. If the runner could
   # delete, a bug in the copy driver could destroy a prior snapshot.
   assert {
-    condition = !can(regex("s3:Delete", data.aws_iam_policy_document.runner.json))
+    condition     = !can(regex("s3:Delete", data.aws_iam_policy_document.runner.json))
     error_message = "the runner must hold no delete permission of any kind"
   }
 
@@ -142,6 +142,66 @@ run "runner_is_assumable_only_by_ec2" {
   }
 }
 
+# The flow-log delivery role. It exists because modules/copy-runner's
+# AVD-AWS-0178 suppression rested on a false claim -- a Gateway Endpoint has no
+# ENI, so the 51 TB is recorded on the runner's own interface and flow logs
+# were never exempt -- and the VPC therefore had no audit trail at all while an
+# instance held credentials to the whole archive.
+run "flow_log_role_is_assumable_only_by_the_flow_logs_service" {
+  command = plan
+
+  # A service principal, not an account and not a wildcard. This role can write
+  # into the audit trail, so anything else able to assume it could also forge
+  # or flood the record that is supposed to describe them.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.flow_logs_assume.json).Statement :
+      s.Principal.Service
+    ][0] == "vpc-flow-logs.amazonaws.com"
+    error_message = "only the VPC Flow Logs service principal may assume the delivery role"
+  }
+
+  # ci_apply's iam:PassRole is scoped to cloud-hub-backup-*, and envs/prod
+  # constructs this ARN by name rather than reading bootstrap's state. Renaming
+  # the role without renaming it there hands the flow-logs service a role that
+  # does not exist -- an apply that succeeds and a log group that stays empty.
+  assert {
+    condition     = aws_iam_role.flow_logs.name == "cloud-hub-backup-flow-logs"
+    error_message = "the delivery role name must stay cloud-hub-backup-flow-logs: the PassRole scope and the ARN envs/prod constructs both depend on it"
+  }
+}
+
+run "flow_log_role_can_only_write_this_project_s_log_streams" {
+  command = plan
+
+  # Set equality, not containment. logs:CreateLogGroup in particular must never
+  # appear: the group is an OpenTofu-managed resource with a retention policy,
+  # and a delivery role able to create groups could make untracked ones
+  # anywhere in the account.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.flow_logs.json).Statement :
+      s.Action if try(s.Sid, "") == "DeliverRunnerFlowLogs"
+      ][0]])) == toset([
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ])
+    error_message = "the delivery role holds exactly CreateLogStream and PutLogEvents; CreateLogGroup and the Describes AWS's example policy adds are deliberately absent"
+  }
+
+  # CreateLogStream and PutLogEvents authorise against the LOG-STREAM resource
+  # type, whose ARN is the group ARN plus :log-stream:. Naming the bare log
+  # group here would grant the role nothing usable, and the failure would show
+  # up only as an empty log group after a run.
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.flow_logs.json).Statement :
+      s.Resource if try(s.Sid, "") == "DeliverRunnerFlowLogs"
+    ][0] == "arn:aws:logs:us-west-2:123456789012:log-group:/aws/vpc/flow-logs/cloud-hub-backup-runner:log-stream:*"
+    error_message = "the delivery role must be scoped to the log streams of this project's own flow-log group, by the same literal name modules/copy-runner creates"
+  }
+}
+
 run "cleanup_can_delete_versions_and_nothing_else" {
   command = plan
 
@@ -156,7 +216,7 @@ run "cleanup_can_delete_versions_and_nothing_else" {
   # s3:DeleteObject (without Version) only adds a delete marker, which in a
   # versioned bucket reclaims nothing while continuing to bill.
   assert {
-    condition = !can(regex("\"s3:DeleteObject\"", data.aws_iam_policy_document.cleanup.json))
+    condition     = !can(regex("\"s3:DeleteObject\"", data.aws_iam_policy_document.cleanup.json))
     error_message = "cleanup must delete versions, not create delete markers"
   }
 }
@@ -203,9 +263,30 @@ Create `bootstrap/operational-roles.tf`:
 # policy documents render to fully-known JSON at plan time and stay testable.
 
 locals {
-  archive_arn        = "arn:aws:s3:::${var.archive_bucket_name}"
-  source_secret_arn  = "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:${var.source_credentials_secret_name}-*"
-  snapshot_objects   = "${local.archive_arn}/snapshots/*"
+  archive_arn       = "arn:aws:s3:::${var.archive_bucket_name}"
+  source_secret_arn = "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:${var.source_credentials_secret_name}-*"
+  snapshot_objects  = "${local.archive_arn}/snapshots/*"
+
+  # NAME AGREEMENT ACROSS TWO ROOTS. Keep in step with
+  # modules/copy-runner/network.tf's local.flow_log_group_name, which is what
+  # actually creates this log group; nothing here can read it, because the two
+  # roots do not share state. Three things are scoped to this exact name: the
+  # delivery role's policy below, ci_apply's logs grant in main.tf, and the
+  # module's aws_cloudwatch_log_group. A rename in one place and not the others
+  # produces a role that can write nowhere and a flow log whose delivery status
+  # goes to FAILED -- visible only in the flow log's own status field, long
+  # after a clean apply.
+  #
+  # The module builds it as "/aws/vpc/flow-logs/${var.name_prefix}-runner" and
+  # name_prefix defaults to cloud-hub-backup, so the two agree at the default.
+  flow_log_group_name = "/aws/vpc/flow-logs/cloud-hub-backup-runner"
+
+  # CreateLogStream and PutLogEvents both authorise against the LOG-STREAM
+  # resource type, not the log group (verified against AWS's service
+  # authorization reference for CloudWatch Logs, where log-stream's ARN format
+  # is log-group:${LogGroupName}:log-stream:${LogStreamName}). Naming the bare
+  # log-group ARN here would grant the delivery role nothing it can use.
+  flow_log_streams_arn = "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:${local.flow_log_group_name}:log-stream:*"
 }
 
 # --- runner: the EC2 instance that streams objects into the archive ---------
@@ -314,6 +395,110 @@ resource "aws_iam_role_policy" "cleanup" {
   role   = aws_iam_role.cleanup.id
   policy = data.aws_iam_policy_document.cleanup.json
 }
+
+# --- flow-log delivery: the runner VPC's audit trail ------------------------
+#
+# WHY THIS ROLE EXISTS. modules/copy-runner carried a
+# #trivy:ignore:AVD-AWS-0178 suppression whose justification was factually
+# wrong: it claimed the 51 TB never crossed an ENI a flow log would observe.
+# An S3 Gateway Endpoint has no ENI of its own -- the prefix-list route only
+# changes which route entry sends the traffic, not which interface it leaves
+# from -- so every byte is recorded on the runner instance's own ENI, and Flow
+# Logs record ENI traffic regardless of route. The real state of affairs was
+# that a VPC holding credentials to 51 TB of production data, with egress open
+# to 0.0.0.0/0 on 443, had no audit trail at all during exactly the window it
+# held them. This role, plus the log group and aws_flow_log in the module,
+# closes that; the suppression is gone.
+#
+# WHY IT IS HERE AND NOT IN THE MODULE. Same reason as the two roles above:
+# ci_apply holds no IAM write action, so an aws_iam_role declared in a
+# CI-applied module fails at apply time with AccessDenied on iam:CreateRole.
+# The module receives only the constructed ARN through a variable, exactly the
+# way modules/archive-bucket receives cleanup_role_arn.
+#
+# COST, since "enable flow logs" reads like it should be expensive on a 51 TB
+# transfer and is not: CloudWatch Logs bills flow logs per GB of log data
+# INGESTED, and a flow log record is emitted once per flow per aggregation
+# window (the module sets the 10-minute window), not once per byte or packet.
+# rclone moves the bulk over a small number of long-lived HTTPS connections,
+# so a ~12-hour run produces on the order of hundreds to low thousands of
+# records -- megabytes of log data. The module's 30-day retention bounds
+# storage. This is cheap because of the record count of an almost-always-idle
+# VPC, NOT because endpoint traffic escapes logging.
+data "aws_iam_policy_document" "flow_logs_assume" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["vpc-flow-logs.amazonaws.com"]
+    }
+
+    # NO aws:SourceAccount / aws:SourceArn CONDITION, and unlike the Chatbot
+    # role's the reason is not that AWS fails to populate the keys -- AWS does
+    # document them for flow-log delivery roles. It is left off deliberately
+    # and recorded here as a minor to revisit, rather than added blind:
+    #
+    #   * the confused-deputy vector barely exists for this role. To make VPC
+    #     Flow Logs assume it, a caller must CREATE a flow log naming it, and
+    #     ec2:CreateFlowLogs plus iam:PassRole on cloud-hub-backup-* are both
+    #     needed in THIS account to do that -- there is no cross-account
+    #     caller to confuse;
+    #   * what the role can do if assumed is one log group's log streams,
+    #     nothing else;
+    #   * and a condition on a key the service does not populate the way the
+    #     policy expects denies delivery SILENTLY -- flow logs report it in
+    #     their own LogDeliveryStatus field, not as an apply error. This repo
+    #     has been bitten twice by conditions that passed every structural
+    #     test and denied a real call.
+    #
+    # Add it with aws:SourceAccount = this account and ArnLike aws:SourceArn =
+    # arn:aws:ec2:<region>:<account>:vpc-flow-log/*, and then verify against a
+    # live flow log that records actually arrive. A passing plan proves nothing.
+  }
+}
+
+data "aws_iam_policy_document" "flow_logs" {
+  # Exactly what delivery needs to write, and nothing that lets the delivery
+  # role choose where it writes.
+  #
+  # AWS's own example policy for this role also lists logs:CreateLogGroup,
+  # logs:DescribeLogGroups and logs:DescribeLogStreams, on "*". All three are
+  # deliberately absent:
+  #
+  #   * CreateLogGroup would let the delivery role create log groups anywhere
+  #     in the account. The group is created by the module, as a resource under
+  #     OpenTofu's management with a retention policy attached -- a group
+  #     conjured by the delivery service would have neither.
+  #   * The two Describes are enumeration, which delivery into a group it was
+  #     handed by ARN does not need.
+  #
+  # If a flow log ever reports an access error in its LogDeliveryStatus, add
+  # logs:DescribeLogStreams on local.flow_log_streams_arn first -- do NOT
+  # widen this to "*", and do not add CreateLogGroup.
+  statement {
+    sid    = "DeliverRunnerFlowLogs"
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = [local.flow_log_streams_arn]
+  }
+}
+
+resource "aws_iam_role" "flow_logs" {
+  name               = "cloud-hub-backup-flow-logs"
+  description        = "Assumed by VPC Flow Logs to deliver the runner VPC's records to CloudWatch Logs"
+  assume_role_policy = data.aws_iam_policy_document.flow_logs_assume.json
+}
+
+resource "aws_iam_role_policy" "flow_logs" {
+  name   = "deliver-flow-logs"
+  role   = aws_iam_role.flow_logs.id
+  policy = data.aws_iam_policy_document.flow_logs.json
+}
 ```
 
 - [ ] **Step 5: Add the outputs**
@@ -413,10 +598,36 @@ provider "aws" {
 
 variables {
   aws_region = "us-west-2"
+
+  # 123456789012 is AWS's documentation placeholder. This repo is public and a
+  # pytest guard fails the build on any other 12-digit run in a tracked file.
+  flow_log_role_arn = "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
 }
 
 run "s3_gateway_endpoint_exists_and_is_routed" {
   command = plan
+
+  # Both aws_route_table.runner.id and aws_vpc_endpoint.s3.id are
+  # provider-assigned and therefore unknown at plan time -- and OpenTofu
+  # 1.11.4 never resolves an `unknown == unknown` comparison to a concrete
+  # true, even when both sides are literally the same expression (verified:
+  # `aws_route_table.runner.id == aws_route_table.runner.id` alone still
+  # errors "Unknown condition run"). Without overriding them to known
+  # literals here, the wiring assertions below could not be evaluated at
+  # all, for a correctly-wired config or a misdirected one alike.
+  override_resource {
+    target = aws_route_table.runner
+    values = {
+      id = "rtb-0000000000000aaaa"
+    }
+  }
+
+  override_resource {
+    target = aws_vpc_endpoint.s3
+    values = {
+      id = "vpce-0000000000000aaaa"
+    }
+  }
 
   assert {
     condition     = aws_vpc_endpoint.s3.vpc_endpoint_type == "Gateway"
@@ -430,9 +641,23 @@ run "s3_gateway_endpoint_exists_and_is_routed" {
 
   # An endpoint that exists but is not associated with the subnet's route
   # table does nothing, and the traffic silently takes the default route.
+  #
+  # Asserted against the actual wiring (which route table, which endpoint),
+  # not against length(). Without count/for_each this resource reference is
+  # a singleton object, and length() of an object counts its *attributes*
+  # (3, matching this resource type's own schema), not instances -- it can
+  # never be made to fail this way. A hard-coded count = 1 would "fix" the
+  # symptom but make the assertion tautologically true on the resource's
+  # mere presence, so a route_table_id typo pointing at the wrong route
+  # table -- the actual $2,304-per-run failure mode -- would still pass.
   assert {
-    condition     = length(aws_vpc_endpoint_route_table_association.s3) == 1
-    error_message = "the endpoint must be associated with the subnet's route table"
+    condition     = aws_vpc_endpoint_route_table_association.s3.route_table_id == aws_route_table.runner.id
+    error_message = "the S3 endpoint must be associated with the route table the runner's subnet actually uses"
+  }
+
+  assert {
+    condition     = aws_vpc_endpoint_route_table_association.s3.vpc_endpoint_id == aws_vpc_endpoint.s3.id
+    error_message = "the association must target the S3 gateway endpoint"
   }
 }
 
@@ -444,6 +669,108 @@ run "no_nat_gateway_anywhere" {
   assert {
     condition     = length(aws_nat_gateway.this) == 0
     error_message = "there must be no NAT gateway: 51 TB through one costs ~$2,304 per run"
+  }
+}
+
+run "flow_log_group_is_retained_rather_than_kept_forever" {
+  command = plan
+
+  # No override_resource in this run, deliberately: both values below are
+  # literals in the configuration, so they are known at plan time. Overriding
+  # the resource to make them "known" would be asserting against the override.
+  assert {
+    condition     = aws_cloudwatch_log_group.flow_logs.retention_in_days == 30
+    error_message = "the flow-log group must set a retention: the CloudWatch default is Never Expire, which bills for an idle VPC's records forever"
+  }
+
+  # The delivery role's policy in bootstrap and ci_apply's logs grant are both
+  # scoped to this literal path, in a root that does not share state with this
+  # one. A rename here alone produces a flow log that delivers nothing, and
+  # says so only in its own LogDeliveryStatus field.
+  assert {
+    condition     = aws_cloudwatch_log_group.flow_logs.name == "/aws/vpc/flow-logs/cloud-hub-backup-runner"
+    error_message = "the flow-log group name must stay in step with bootstrap's local.flow_log_group_name"
+  }
+}
+
+run "flow_logs_record_the_runner_vpc" {
+  command = plan
+
+  # aws_vpc.this.id and the log group's arn are provider-assigned, so they are
+  # unknown at plan time, and OpenTofu 1.11.4 will not resolve an
+  # `unknown == unknown` comparison even against itself -- the same gotcha
+  # documented in the first run block. Overriding them to known literals is
+  # what makes the wiring assertions evaluable at all.
+  override_resource {
+    target = aws_vpc.this
+    values = {
+      id = "vpc-0000000000000aaaa"
+    }
+  }
+
+  override_resource {
+    target = aws_cloudwatch_log_group.flow_logs
+    values = {
+      arn = "arn:aws:logs:us-west-2:123456789012:log-group:/aws/vpc/flow-logs/cloud-hub-backup-runner"
+    }
+  }
+
+  # The whole point of the resource. A flow log attached to the subnet or to a
+  # single ENI would look identical in a diff and would stop recording the
+  # moment the runner is relaunched into a different interface.
+  assert {
+    condition     = aws_flow_log.runner.vpc_id == aws_vpc.this.id
+    error_message = "the flow log must monitor the runner VPC itself, not a subnet or an individual interface"
+  }
+
+  assert {
+    condition     = aws_flow_log.runner.log_destination == aws_cloudwatch_log_group.flow_logs.arn
+    error_message = "the flow log must deliver into this module's own log group, which is the only destination the bootstrap delivery role can write to"
+  }
+
+  # ACCEPT-only would drop exactly the records that show something trying to
+  # reach a box whose security group has no ingress rule at all.
+  assert {
+    condition     = aws_flow_log.runner.traffic_type == "ALL"
+    error_message = "flow logs must capture rejected traffic as well as accepted"
+  }
+
+  assert {
+    condition     = aws_flow_log.runner.iam_role_arn == "arn:aws:iam::123456789012:role/cloud-hub-backup-flow-logs"
+    error_message = "the flow log must use the bootstrap-owned delivery role passed in as flow_log_role_arn"
+  }
+}
+
+# ci_apply's ec2:, logs: and ssm: grants are conditioned on
+# aws:RequestTag/Project == "cloud-hub-backup" for creates and
+# ec2:ResourceTag/Project for mutations, because EC2 resources have no name to
+# scope an ARN to. A taggable resource here that does not carry that exact tag
+# is not a cosmetic inconsistency -- CI cannot create it, and the apply stops
+# with AccessDenied on the create call.
+#
+# Asserted against `tags`, the configured map, rather than `tags_all`:
+# `tags_all` folds in the caller's provider default_tags, and envs/prod sets
+# Project to the REPO name (cloud-hub-bucket-backup) there. It is precisely
+# because the resource-level tag overrides that one that this must be checked
+# on the resource-level map.
+run "every_taggable_resource_carries_the_project_tag" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for t in [
+        aws_vpc.this.tags,
+        aws_internet_gateway.this.tags,
+        aws_subnet.runner.tags,
+        aws_route_table.runner.tags,
+        aws_vpc_endpoint.s3.tags,
+        aws_security_group.runner.tags,
+        aws_vpc_security_group_egress_rule.https.tags,
+        aws_cloudwatch_log_group.flow_logs.tags,
+        aws_flow_log.runner.tags,
+      ] : try(t["Project"], "") == "cloud-hub-backup"
+    ])
+    error_message = "every taggable resource in this module must carry Project = cloud-hub-backup: ci_apply's EC2/logs/SSM grants are conditioned on that exact tag, so an untagged resource fails the apply with AccessDenied"
   }
 }
 
@@ -500,8 +827,41 @@ variable "vpc_cidr" {
 
 variable "tags" {
   type        = map(string)
-  description = "Tags applied to every resource."
+  description = <<-EOT
+    Tags applied to every resource. The Project tag is NOT taken from here --
+    network.tf pins it, because ci_apply's permissions are conditioned on its
+    exact value and an inherited one denies the apply. See local.tags.
+  EOT
   default     = {}
+}
+
+variable "flow_log_role_arn" {
+  type        = string
+  description = <<-EOT
+    ARN of the role VPC Flow Logs assumes to deliver this VPC's records to
+    CloudWatch Logs.
+
+    Created in bootstrap/operational-roles.tf as cloud-hub-backup-flow-logs,
+    not here: ci_apply holds no IAM write action, so an aws_iam_role declared
+    in a CI-applied module fails at apply time with AccessDenied on
+    iam:CreateRole. The caller constructs this ARN from the account ID, the
+    same way modules/archive-bucket receives cleanup_role_arn -- the two roots
+    do not share state.
+
+    No default. A flow log with no delivery role is not a degraded audit trail,
+    it is none at all, and an omission should stop the plan rather than quietly
+    produce a VPC with no record of its traffic.
+  EOT
+
+  validation {
+    # An UNSET GitHub Actions vars.* reference expands to the empty string and
+    # OVERRIDES a default rather than falling back to it -- this repo has
+    # already shipped one bug of exactly that shape (see the guard on
+    # archive_bucket_name). An empty or malformed value here would otherwise
+    # reach AWS as a flow log with an unusable DeliverLogsPermissionArn.
+    condition     = can(regex("^arn:aws:iam::[0-9]{12}:role/.+$", var.flow_log_role_arn))
+    error_message = "flow_log_role_arn must be a full IAM role ARN, arn:aws:iam::<12-digit-account>:role/<name>. An empty value here usually means the variable that feeds it is unset in GitHub Actions -- an unset vars.* expands to \"\", which overrides rather than falls back."
+  }
 }
 ```
 
@@ -520,6 +880,44 @@ terraform {
   }
 }
 
+locals {
+  # THIS TAG IS LOAD-BEARING FOR THE APPLY. IT IS NOT DECORATION.
+  #
+  # ci_apply -- the role that applies this module through envs/prod -- has no
+  # way to scope its EC2 permissions by name, because EC2 assigns IDs at create
+  # time. Its grants are therefore conditioned on the Project tag:
+  # aws:RequestTag/Project on creates, ec2:ResourceTag/Project on mutations
+  # (see bootstrap/main.tf). A taggable resource in this module that does NOT
+  # carry Project = "cloud-hub-backup" cannot be created by CI at all -- the
+  # apply stops with AccessDenied on the create call itself.
+  #
+  # So: every taggable resource in this module merges local.tags. That includes
+  # the launch template and the SSM document Task 5 adds. A new resource here
+  # without it plans clean and fails the apply.
+  #
+  # MUST MATCH bootstrap/main.tf's local.project_tag exactly. The two roots do
+  # not share state, so nothing checks the agreement except the tests on both
+  # sides.
+  #
+  # WHY IT IS MERGED AFTER var.tags rather than left to the caller: envs/prod's
+  # provider declares default_tags { Project = "cloud-hub-bucket-backup" } --
+  # the REPO name, one word longer than the value ci_apply's condition tests
+  # for. default_tags flow into the same TagSpecification that aws:RequestTag
+  # reads, so inheriting it would deny every create in this module. A
+  # resource-level tag wins over default_tags on a key collision, which is what
+  # pinning it here relies on.
+  project_tag = "cloud-hub-backup"
+
+  tags = merge(var.tags, { Project = local.project_tag })
+
+  # MUST MATCH bootstrap/operational-roles.tf's local.flow_log_group_name. The
+  # delivery role's policy is scoped to this group's log streams and ci_apply's
+  # logs grant is scoped to this group, both by literal name. Rename it in one
+  # place only and the flow log is created but delivers nothing -- reported in
+  # the flow log's own LogDeliveryStatus, never as an apply error.
+  flow_log_group_name = "/aws/vpc/flow-logs/${var.name_prefix}-runner"
+}
+
 # A VPC whose entire purpose is to give the runner an S3 Gateway Endpoint.
 #
 # Public subnet with an internet gateway, deliberately, rather than a private
@@ -534,25 +932,33 @@ resource "aws_vpc" "this" {
   enable_dns_support   = true
   enable_dns_hostnames = true
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 resource "aws_internet_gateway" "this" {
   vpc_id = aws_vpc.this.id
-  tags   = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags   = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
+# trivy AVD-AWS-0164 ("Subnet associates public IP address") is declined
+# here, deliberately, not overlooked: this is the design decision explained
+# above the VPC resource. The instance still accepts zero inbound
+# connections -- the security group below has no ingress rule at all, on
+# any port, from anywhere -- so the public IP is reachable but the door is
+# not open. It exists only so the SSM agent can dial *out* to the Session
+# Manager service; nothing can dial in.
+#trivy:ignore:AVD-AWS-0164
 resource "aws_subnet" "runner" {
   vpc_id                  = aws_vpc.this.id
   cidr_block              = var.vpc_cidr
   map_public_ip_on_launch = true
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 resource "aws_route_table" "runner" {
   vpc_id = aws_vpc.this.id
-  tags   = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags   = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 resource "aws_route" "internet" {
@@ -574,7 +980,7 @@ resource "aws_vpc_endpoint" "s3" {
   service_name      = "com.amazonaws.${var.aws_region}.s3"
   vpc_endpoint_type = "Gateway"
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-s3" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-s3" })
 }
 
 resource "aws_vpc_endpoint_route_table_association" "s3" {
@@ -602,7 +1008,7 @@ resource "aws_security_group" "runner" {
   # at plan time, so `length(...) == 0` cannot be evaluated and the
   # no-inbound property is untestable. Verified against OpenTofu 1.11.4.
 
-  tags = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 
 # Declared with count = 0 so "the runner accepts no inbound traffic" is an
@@ -614,8 +1020,24 @@ resource "aws_vpc_security_group_ingress_rule" "none" {
   security_group_id = aws_security_group.runner.id
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
+
+  # Tagged despite count = 0, so that un-gating it does not silently produce
+  # the one resource in this module CI cannot create. See local.tags.
+  tags = merge(local.tags, { Name = "${var.name_prefix}-ingress" })
 }
 
+# trivy AVD-AWS-0104 ("Security group rule allows unrestricted egress to any
+# IP address") is declined here. Both destinations this rule serves --
+# Session Manager's service endpoint and S3 -- are AWS-managed services
+# whose IP ranges are published and change without notice, so a "narrower"
+# CIDR would mean maintaining an ip-ranges.json-derived allowlist for a
+# security property this rule does not actually provide anyway: the real
+# control is that the security group has no ingress rule at all (see
+# aws_vpc_security_group_ingress_rule.none above), so nothing can be
+# reached regardless of how wide the egress destination is. Restricting
+# egress here would add fragility without reducing the runner's actual
+# attack surface.
+#trivy:ignore:AVD-AWS-0104
 resource "aws_vpc_security_group_egress_rule" "https" {
   description       = "Outbound HTTPS for Systems Manager and S3"
   security_group_id = aws_security_group.runner.id
@@ -623,6 +1045,88 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   from_port         = 443
   to_port           = 443
   cidr_ipv4         = "0.0.0.0/0"
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-https-egress" })
+}
+
+# --- the audit trail for all of the above -----------------------------------
+#
+# Enabled, not suppressed. The AVD-AWS-0178 finding that used to be silenced
+# above the VPC was silenced on a false premise: an S3 Gateway Endpoint has no
+# ENI of its own, so the 51 TB leaves on the runner instance's OWN network
+# interface and Flow Logs record ENI traffic whatever route sent it. The
+# suppression was claiming exemption from something that was never exempt,
+# which left an instance holding credentials to 51 TB of production data --
+# with egress open to 0.0.0.0/0 on 443, deliberately -- with no record of where
+# any of it went.
+#
+# What this actually costs, because "flow logs on a 51 TB transfer" reads
+# alarming and is not: CloudWatch Logs bills per GB of log data INGESTED, and a
+# flow log emits one record per flow per aggregation window -- not per byte,
+# not per packet. rclone streams over a small number of long-lived HTTPS
+# connections, so a twelve-hour run at the ten-minute window below is on the
+# order of hundreds to low thousands of records. Megabytes of logs, for a VPC
+# that is idle between two runs a year.
+# trivy AVD-AWS-0017 ("Log group is not encrypted", LOW) is declined here, and
+# the reasoning is written out because the suppression this file just deleted
+# was declined on a claim that turned out to be false.
+#
+# What is true: CloudWatch Logs already encrypts log data at rest by default,
+# with AWS-managed keys. The finding is not "this is plaintext" -- it is "a
+# customer-managed key would give you rotation control and the ability to
+# revoke". What a flow log record contains is the five-tuple plus counters:
+# source and destination address, ports, protocol, packet and byte counts,
+# accept/reject, and a timestamp. No object keys, no credentials, no payload --
+# the 2i2c credentials live in Secrets Manager and the objects themselves never
+# appear here.
+#
+# What a CMK would cost, against that: a key policy granting
+# logs.us-west-2.amazonaws.com use of the key, roughly $1/month plus per-request
+# charges against a ~$50/month storage bill, kms: grants that ci_apply does not
+# have -- and kms:CreateKey accepts NO resource ARN, so adding it would be a new
+# unscopable write on a role this file has spent three rounds narrowing. Worst
+# of all for this particular resource: if the key becomes unavailable,
+# CloudWatch Logs can no longer read or ingest the group's data, so the failure
+# mode of the encryption is the silent loss of the audit trail that the flow log
+# exists to provide.
+#
+# Revisit if flow log records ever start carrying anything sensitive, or if this
+# project acquires a CMK for another reason -- reusing an existing key would
+# change the cost calculation entirely.
+#trivy:ignore:AVD-AWS-0017
+resource "aws_cloudwatch_log_group" "flow_logs" {
+  name = local.flow_log_group_name
+
+  # Long enough to investigate a run after the fact -- a snapshot takes about
+  # twelve hours and runs twice a year, so 30 days covers the whole window plus
+  # a month of hindsight -- and short enough that an idle VPC's records do not
+  # accumulate a bill forever.
+  retention_in_days = 30
+
+  tags = merge(local.tags, { Name = local.flow_log_group_name })
+}
+
+resource "aws_flow_log" "runner" {
+  vpc_id = aws_vpc.this.id
+
+  # ALL, not ACCEPT: a rejected connection attempt is the more interesting half
+  # of the record for a box that should be receiving none at all.
+  traffic_type = "ALL"
+
+  log_destination_type = "cloud-watch-logs"
+  log_destination      = aws_cloudwatch_log_group.flow_logs.arn
+
+  # Authored in bootstrap/, passed in by ARN. Declaring the role here would
+  # fail the apply on iam:CreateRole -- ci_apply holds no IAM write action --
+  # which is the same split modules/archive-bucket uses for cleanup_role_arn.
+  iam_role_arn = var.flow_log_role_arn
+
+  # Ten minutes rather than the one-minute alternative. A long-lived rclone
+  # connection produces one record per window, so this is roughly a tenfold
+  # reduction in records for the same visibility into who talked to whom.
+  max_aggregation_interval = 600
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-runner" })
 }
 ```
 
@@ -653,7 +1157,7 @@ output "security_group_id" {
 cd modules/copy-runner && tofu init && tofu test
 ```
 
-Expected: `Success! 3 passed, 0 failed.`
+Expected: `Success! 6 passed, 0 failed.`
 
 - [ ] **Step 7: Prove the NAT guard fires**
 
@@ -1147,12 +1651,26 @@ and billing 180 days of Deep Archive minimum for nothing."
 **Files:**
 - Create: `modules/copy-runner/compute.tf`
 - Create: `modules/copy-runner/ssm.tf`
-- Modify: `modules/copy-runner/variables.tf` (add `runner_role_arn`, `instance_type`, `archive_bucket_name`, `source_credentials_secret_name`)
+- Modify: `modules/copy-runner/variables.tf` (add `runner_instance_profile_arn`, `instance_type`, `archive_bucket_name`, `source_credentials_secret_name`)
 - Modify: `modules/copy-runner/outputs.tf` (add `launch_template_id`, `ssm_document_name`)
+- Modify: `bootstrap/operational-roles.tf` (add the instance profile — see below)
+- Modify: `bootstrap/outputs.tf` (add `runner_instance_profile_arn`)
 - Create: `modules/copy-runner/tests/compute.tftest.hcl`
 
 **Interfaces:**
-- Consumes: `subnet_id`, `security_group_id` from Task 2; `runner_role_arn` output from Task 1.
+- Consumes: `subnet_id`, `security_group_id` from Task 2; `runner_instance_profile_arn` from `bootstrap/`.
+
+**An instance profile is an IAM resource, so it lives in `bootstrap/`.** `ci_apply` holds no IAM write action, and granting `iam:CreateInstanceProfile` would contradict the rule that bootstrap owns all IAM — the rule that closed a privilege-escalation path earlier in this project. Create it alongside the runner role in `bootstrap/operational-roles.tf` and pass its ARN in:
+
+```hcl
+resource "aws_iam_instance_profile" "runner" {
+  name = "cloud-hub-backup-runner"
+  role = aws_iam_role.runner.name
+  tags = local.tags
+}
+```
+
+with a matching output. `ci_apply` already holds `iam:GetInstanceProfile` on `instance-profile/cloud-hub-backup-*` so it can refresh the resource without being able to create it.
 - Produces: outputs `launch_template_id` (`string`) and `ssm_document_name` (`string`, value `"cloud-hub-backup-snapshot"`). Task 6's runbook invokes the document by that name.
 
 The instance type default is `c7gn.4xlarge`: 30 Gbps of network baseline on Graviton, roughly $0.86/hour on-demand. At ~10 Gbps sustained, 51 TB takes about 12 hours for about $10 of compute — comfortably inside a 12-hour credential window, with headroom.
@@ -1173,7 +1691,7 @@ provider "aws" {
 
 variables {
   aws_region                     = "us-west-2"
-  runner_role_arn                = "arn:aws:iam::123456789012:role/cloud-hub-backup-runner"
+  runner_instance_profile_arn    = "arn:aws:iam::123456789012:instance-profile/cloud-hub-backup-runner"
   archive_bucket_name            = "example-cloud-hub-archive"
   source_credentials_secret_name = "cloud-hub-backup/source-credentials"
 }
@@ -1210,8 +1728,8 @@ run "instance_uses_the_runner_role_and_has_a_public_ip" {
   command = plan
 
   assert {
-    condition     = aws_iam_instance_profile.runner.role == "cloud-hub-backup-runner"
-    error_message = "instance profile must carry the runner role"
+    condition     = aws_launch_template.runner.iam_instance_profile[0].arn == var.runner_instance_profile_arn
+    error_message = "the launch template must use the instance profile bootstrap created"
   }
 
   # Public IP is deliberate: it is how SSM control traffic reaches the
@@ -1266,9 +1784,12 @@ Expected: FAIL — the compute resources and the four new variables do not exist
 Append to `modules/copy-runner/variables.tf`:
 
 ```hcl
-variable "runner_role_arn" {
+variable "runner_instance_profile_arn" {
   type        = string
-  description = "ARN of the instance role created in bootstrap."
+  description = <<-EOT
+    ARN of the instance profile created in bootstrap. An instance profile is an
+    IAM resource, so ci_apply cannot create it — it can only read it.
+  EOT
 }
 
 variable "archive_bucket_name" {
@@ -1303,11 +1824,8 @@ data "aws_ssm_parameter" "al2023_arm64" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
 }
 
-resource "aws_iam_instance_profile" "runner" {
-  name = "${var.name_prefix}-runner"
-  role = reverse(split("/", var.runner_role_arn))[0]
-  tags = var.tags
-}
+# The instance profile is NOT declared here. It is an IAM resource, created in
+# bootstrap/ and passed in by ARN, because ci_apply holds no IAM write action.
 
 resource "aws_launch_template" "runner" {
   name          = "${var.name_prefix}-runner"
@@ -1315,7 +1833,7 @@ resource "aws_launch_template" "runner" {
   instance_type = var.instance_type
 
   iam_instance_profile {
-    arn = aws_iam_instance_profile.runner.arn
+    arn = var.runner_instance_profile_arn
   }
 
   network_interfaces {
@@ -1355,10 +1873,10 @@ resource "aws_launch_template" "runner" {
 
   tag_specifications {
     resource_type = "instance"
-    tags          = merge(var.tags, { Name = "${var.name_prefix}-runner" })
+    tags          = merge(local.tags, { Name = "${var.name_prefix}-runner" })
   }
 
-  tags = var.tags
+  tags = local.tags
 }
 ```
 
@@ -1421,7 +1939,7 @@ resource "aws_ssm_document" "snapshot" {
     }]
   })
 
-  tags = var.tags
+  tags = local.tags
 }
 ```
 
@@ -1484,21 +2002,28 @@ Add to `envs/prod/main.tf`, after the existing `observability` module block:
 
 ```hcl
 locals {
-  runner_role_arn = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-runner"
+  # Constructed, not read: bootstrap/ and envs/prod do not share state, and an
+  # IAM ARN does not need the principal to exist at plan time. Same pattern as
+  # cleanup_role_arn above.
+  runner_instance_profile_arn = "arn:aws:iam::${var.account_id}:instance-profile/cloud-hub-backup-runner"
+  flow_log_role_arn           = "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-flow-logs"
 }
 
 module "copy_runner" {
   source = "../../modules/copy-runner"
 
   aws_region                     = var.aws_region
-  runner_role_arn                = local.runner_role_arn
+  runner_instance_profile_arn    = local.runner_instance_profile_arn
+  flow_log_role_arn              = local.flow_log_role_arn
   archive_bucket_name            = var.archive_bucket_name
   source_credentials_secret_name = module.archive_bucket.source_credentials_secret_name
   instance_type                  = var.runner_instance_type
 }
 ```
 
-The role ARN is constructed rather than read, for the same reason `cleanup_role_arn` already is: `bootstrap/` and `envs/prod` do not share state, and an IAM ARN does not need the principal to exist at plan time.
+Both ARNs are constructed rather than read, for the same reason `cleanup_role_arn` already is: `bootstrap/` and `envs/prod` do not share state, and an IAM ARN does not need the principal to exist at plan time.
+
+**Confirm the flow-log role's actual name before wiring it.** Task 2 created it in `bootstrap/operational-roles.tf`; read the resource rather than trusting the string above, because a mismatched constructed ARN fails at apply with a confusing IAM error rather than at plan.
 
 - [ ] **Step 2: Add the variable and outputs**
 
