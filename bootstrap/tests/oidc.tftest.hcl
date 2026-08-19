@@ -246,10 +246,16 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
   # hardcoded string.
 
   # The load-bearing one: the set of iam:-prefixed actions granted across all
-  # Allow statements must be EXACTLY these five. Equality, not a subset check,
+  # Allow statements must be EXACTLY these six. Equality, not a subset check,
   # so it fails both ways -- a re-added iam:CreateRole fails it, and so does an
   # extraction that silently matched nothing (an empty set is not equal to the
-  # five), which is what keeps the enumeration below from being vacuous.
+  # six), which is what keeps the enumeration below from being vacuous.
+  #
+  # iam:GetInstanceProfile is the sixth and it is a READ, added ahead of the
+  # move of aws_iam_instance_profile.runner into bootstrap. It authorises
+  # against the instance-profile resource type rather than role, so the
+  # statement granting it names an instance-profile ARN too -- without that it
+  # would be a permission that can never match.
   assert {
     condition = toset([
       for a in flatten([
@@ -261,9 +267,10 @@ run "ci_role_policies_have_no_privilege_escalation_paths" {
       "iam:GetRolePolicy",
       "iam:ListRolePolicies",
       "iam:ListAttachedRolePolicies",
+      "iam:GetInstanceProfile",
       "iam:PassRole",
     ])
-    error_message = "ci_apply may Allow only the four read-only IAM actions plus the conditioned iam:PassRole -- bootstrap owns all IAM, CI never mints or mutates a role"
+    error_message = "ci_apply may Allow only the five read-only IAM actions plus the conditioned iam:PassRole -- bootstrap owns all IAM, CI never mints or mutates a role or an instance profile"
   }
 
   # The same rule stated as a denylist of the seven write actions that were
@@ -996,5 +1003,55 @@ run "ec2_logs_and_ssm_are_bounded_by_project_tag_conditions" {
       "ec2:AuthorizeSecurityGroupIngress",
     ])
     error_message = "only the two Authorize actions may be granted without a tag condition, and only because each also authorises against the tag-bounded security group"
+  }
+}
+
+# --- the inline policy is approaching a hard IAM limit ------------------------
+#
+# An IAM role's INLINE policies share an aggregate quota of 10,240 characters.
+# ci_apply's `infrastructure` policy has grown with every round of this plan --
+# S3 and SNS, then the CloudWatch and Chatbot scoping, then this plan's ec2,
+# logs and ssm grants -- and nothing anywhere else would warn before it
+# overflowed.
+#
+# The failure mode is why this is worth a test rather than a comment:
+# LimitExceeded on PutRolePolicy, during the ADMIN BOOTSTRAP APPLY, with every
+# other test in this file green beforehand. That is the same class as the three
+# findings this project has already hit where a policy passed every structural
+# check and failed against the real API -- except that this one is a number
+# that can simply be measured in advance.
+#
+# HOW IT IS MEASURED. IAM does not count whitespace when sizing a policy, so
+# the assertion strips it with a regex before taking the length -- asserting on
+# the rendered length would be a different and much larger number (12,255
+# versus 9,138 at the time of writing) and would trip years early. Stripping
+# ALL whitespace equals IAM's count only if no string value in the document
+# contains any; that was checked against the decoded document and no key or
+# value in any of its 26 statements contains a space, tab or newline. Keep it
+# that way -- a Sid with a space in it would make this measure drift low.
+#
+# THE BUDGET IS DELIBERATELY BELOW THE CAP. 9,600 leaves 640 characters, which
+# is roughly two typical statements in this document. The point is that when
+# this fails there is still room to land the change that tripped it and
+# restructure afterwards, rather than the change being blocked outright.
+#
+# WHEN IT TRIPS, THE FIX IS NOT A SECOND INLINE POLICY -- the 10,240 quota is
+# the aggregate across all inline policies on the role, so splitting in place
+# buys nothing. Move a coherent group of statements into an
+# aws_iam_policy/aws_iam_role_policy_attachment pair: customer-managed policies
+# get their own 6,144-character budget each, and up to 10 may be attached. Name
+# it cloud-hub-backup-* -- DenyAttachingPoliciesOutsideProject above already
+# allowlists exactly that prefix, so the split does not need that Deny relaxed.
+#
+# Only ci_apply is measured here. ci_plan's two inline policies total 533
+# characters against the same quota, with no growth pressure on them.
+run "ci_apply_inline_policy_stays_within_its_iam_size_budget" {
+  command = plan
+
+  assert {
+    condition = length(replace(
+      data.aws_iam_policy_document.ci_apply_permissions.json, "/\\s/", ""
+    )) <= 9600
+    error_message = "ci_apply's inline policy is ${length(replace(data.aws_iam_policy_document.ci_apply_permissions.json, "/\\s/", ""))} characters with whitespace stripped, over the 9600 budget this repo sets against IAM's hard 10240-character aggregate quota for a role's inline policies. The 640-character margin is there so this fails while restructuring is still possible: move a group of statements into a cloud-hub-backup-* customer-managed policy and attach it, rather than adding a second inline policy, which shares the same quota."
   }
 }

@@ -864,8 +864,27 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # ability to invoke.
   #
   # The decision instead: bootstrap owns all IAM; CI never mints or mutates a
-  # role. These four read actions are all `tofu plan`/`apply` needs to refresh
+  # role. These five read actions are all `tofu plan`/`apply` needs to refresh
   # the state of roles it does not manage. Do not add a write action here.
+  # iam:GetInstanceProfile is a READ, and it is here ahead of its caller.
+  # aws_iam_instance_profile.runner has to move into this file (see the TODO
+  # block at the end), and once it does, every plan and apply of envs/prod
+  # refreshes it -- a refresh CI must be able to perform on a resource it does
+  # not manage, exactly like the four role reads above.
+  #
+  # THE INSTANCE-PROFILE ARN IS NOT OPTIONAL. iam:GetInstanceProfile authorises
+  # against the instance-profile resource type, not against role -- checked in
+  # AWS's service authorization reference, where its only listed resource is
+  # instance-profile with the ARN form
+  # arn:aws:iam::<account>:instance-profile/<name>. Adding the action while
+  # leaving the resource list role-only would have granted something that can
+  # never match: a permission that reads as present and denies at refresh.
+  #
+  # The four role reads gain nothing from the second ARN -- each authorises
+  # against role only, so on an instance-profile ARN they are inert -- and
+  # GetInstanceProfile gains nothing from the first, for the mirror-image
+  # reason. One statement rather than two is a deliberate saving against this
+  # policy's size budget; see the assertion in bootstrap/tests/oidc.tftest.hcl.
   statement {
     effect = "Allow"
     actions = [
@@ -873,8 +892,12 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
       "iam:GetRolePolicy",
       "iam:ListRolePolicies",
       "iam:ListAttachedRolePolicies",
+      "iam:GetInstanceProfile",
     ]
-    resources = ["arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*"]
+    resources = [
+      "arn:aws:iam::${var.account_id}:role/cloud-hub-backup-*",
+      "arn:aws:iam::${var.account_id}:instance-profile/cloud-hub-backup-*",
+    ]
   }
 
   # iam:PassRole is kept separate from the statement above and gated by
