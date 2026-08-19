@@ -665,17 +665,27 @@ run "ec2_logs_and_ssm_are_bounded_by_project_tag_conditions" {
     error_message = "EC2 mutations must be gated on ec2:ResourceTag/Project == cloud-hub-backup; with the resource element only able to name a type, this condition is the entire boundary"
   }
 
-  # ec2:CreateTags keyed on aws:RequestTag instead would let CI stamp this
-  # project's tag onto any EC2 resource in the account and then apply every
-  # action in the mutate statement to it. It has to be in the ResourceTag
-  # statement, and nowhere else.
+  # ec2:CreateTags is granted in exactly two places and nowhere else: on an
+  # existing resource under ec2:ResourceTag, and as part of a create under
+  # ec2:CreateAction. Granted anywhere a third way -- keyed on aws:RequestTag,
+  # say -- CI could stamp this project's tag onto any EC2 resource in the
+  # account and then apply every action in the mutate statement to it.
+  #
+  # Expressed as set equality over the SIDS THAT GRANT IT rather than as
+  # alltrue() over a filtered list. The filtered-list form passes vacuously
+  # when the filter matches nothing, so deleting ec2:CreateTags outright --
+  # which denies every tagged create in the module -- would have satisfied it.
+  # An empty set is not equal to this two-element one.
   assert {
-    condition = alltrue([
+    condition = toset([
       for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
-      try(s.Sid, "") == "EC2MutateProjectTaggedResources"
+      try(s.Sid, "")
       if s.Effect == "Allow" && contains(flatten([try(s.Action, [])]), "ec2:CreateTags")
+      ]) == toset([
+      "EC2MutateProjectTaggedResources",
+      "EC2TagOnCreateProjectResources",
     ])
-    error_message = "ec2:CreateTags may appear only in the ec2:ResourceTag-conditioned statement: granted on aws:RequestTag it would let CI tag another team's resource into this project's scope"
+    error_message = "ec2:CreateTags must be granted in exactly two statements -- ec2:ResourceTag for existing resources, ec2:CreateAction for tagging during a create -- and in no others"
   }
 
   # The two services whose reference documents a tag key at ACTION level for
@@ -705,27 +715,48 @@ run "ec2_logs_and_ssm_are_bounded_by_project_tag_conditions" {
   # tag-on-create action, wherever it is granted, must carry the RequestTag
   # condition. A second statement added later that grants ec2:CreateVpc without
   # one would silently bypass all four assertions above; this one catches it.
+  #
+  # Written per action as a count, not as alltrue() over statements filtered by
+  # action. The filtered form is vacuous when the filter matches nothing --
+  # deleting every create action would have passed it. Two clauses:
+  #
+  #   * EXACTLY ONE Allow grants the action under the RequestTag condition:
+  #     the grant for the resource being created. Zero means the action, or its
+  #     condition, was dropped -- which the old shape missed entirely.
+  #   * ZERO Allow statements grant it with no condition at all. That is the
+  #     regression that matters, because an unconditioned grant satisfies the
+  #     request on its own and bypasses the tag boundary.
+  #
+  # A second CONDITIONED grant is legitimate and must not fail this: the five
+  # creates that reference an existing VPC are deliberately granted twice --
+  # once against the resource they create (aws:RequestTag) and once against the
+  # VPC they reference (ec2:ResourceTag), because no single key is available
+  # for both. An earlier draft of this assertion demanded exactly one grant in
+  # total and failed on precisely that correct arrangement.
   assert {
     condition = alltrue([
-      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
-      try(s.Condition.StringEquals["aws:RequestTag/Project"], "") == "cloud-hub-backup"
-      if s.Effect == "Allow" && length(setintersection(
-        toset(flatten([try(s.Action, [])])),
-        toset([
-          "ec2:CreateVpc",
-          "ec2:CreateSubnet",
-          "ec2:CreateInternetGateway",
-          "ec2:CreateRouteTable",
-          "ec2:CreateVpcEndpoint",
-          "ec2:CreateSecurityGroup",
-          "ec2:CreateFlowLogs",
-          "ec2:CreateLaunchTemplate",
-          "logs:CreateLogGroup",
-          "ssm:CreateDocument",
-        ])
-      )) > 0
+      for a in [
+        "ec2:CreateVpc",
+        "ec2:CreateSubnet",
+        "ec2:CreateInternetGateway",
+        "ec2:CreateRouteTable",
+        "ec2:CreateVpcEndpoint",
+        "ec2:CreateSecurityGroup",
+        "ec2:CreateFlowLogs",
+        "ec2:CreateLaunchTemplate",
+        "logs:CreateLogGroup",
+        "ssm:CreateDocument",
+        ] : length([
+          for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement : s
+          if s.Effect == "Allow" && contains(flatten([try(s.Action, [])]), a)
+          && try(s.Condition.StringEquals["aws:RequestTag/Project"], "") == "cloud-hub-backup"
+          ]) == 1 && length([
+          for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement : s
+          if s.Effect == "Allow" && contains(flatten([try(s.Action, [])]), a)
+          && try(s.Condition, null) == null
+      ]) == 0
     ])
-    error_message = "every action that supports tag-on-create must be granted only under the aws:RequestTag/Project condition, in whichever statement it appears"
+    error_message = "each tag-on-create action must be granted by exactly one aws:RequestTag/Project-conditioned Allow, and by no unconditioned Allow anywhere in the document"
   }
 
   # THE LOAD-BEARING ONE, and the same shape as the CloudWatch/Chatbot
@@ -763,7 +794,108 @@ run "ec2_logs_and_ssm_are_bounded_by_project_tag_conditions" {
       "ec2:DescribeLaunchTemplateVersions",
       "logs:DescribeLogGroups",
     ])
-    error_message = "only the ec2/logs reads that accept no resource ARN may be granted on \"*\"; every action that can be scoped must be, and any write action reaching this set has escaped the Project tag conditions entirely"
+    error_message = "only these ec2/logs reads may be granted on \"*\"; all but ec2:DescribeVpcAttribute accept no resource ARN at all, that one is a list operation deliberately left with them, and any WRITE action reaching this set has escaped the Project tag conditions entirely"
+  }
+
+  # --- the two companion statements a tagged EC2 create cannot work without --
+  #
+  # Neither is catchable by reasoning about the policy text: both are facts
+  # about how AWS authorises a create that carries tags. An earlier revision
+  # had the create statement and neither companion, and every EC2 create in the
+  # module would have been denied while all sixteen tests passed.
+
+  # ec2:CreateSubnet authorises against the subnet AND the vpc it goes in; the
+  # same is true of the other four here. On those actions AWS's reference
+  # offers only ec2:ResourceTag for the vpc entry -- aws:RequestTag is listed
+  # only against the resource being created -- so the referenced VPC needs its
+  # own statement with its own key. Without it only CreateVpc and
+  # CreateInternetGateway, which reference nothing, would work.
+  assert {
+    condition = toset(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Action if try(s.Sid, "") == "EC2CreateWithinProjectVpc"
+      ][0]])) == toset([
+      "ec2:CreateSubnet",
+      "ec2:CreateRouteTable",
+      "ec2:CreateSecurityGroup",
+      "ec2:CreateVpcEndpoint",
+      "ec2:CreateFlowLogs",
+    ])
+    error_message = "exactly the five creates that reference an existing VPC must be granted against it; dropping one denies that create even though the create statement appears to permit it"
+  }
+
+  #
+  # try() with a "" fallback rather than a bare [0], because here the fallback
+  # FAILS the comparison rather than masking it: a deleted statement and a
+  # condition rekeyed to aws:RequestTag both collapse to "" and both report
+  # this message, instead of an "Invalid index" with no explanation of what
+  # was actually required.
+  assert {
+    condition = try([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["ec2:ResourceTag/Project"]
+      if try(s.Sid, "") == "EC2CreateWithinProjectVpc"
+    ][0], "") == "cloud-hub-backup"
+    error_message = "the referenced-VPC grant must be keyed on ec2:ResourceTag/Project -- aws:RequestTag is not available for a resource the request is not tagging"
+  }
+
+  assert {
+    condition = contains(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "EC2CreateWithinProjectVpc"
+    ][0]]), "arn:aws:ec2:us-west-2:123456789012:vpc/*")
+    error_message = "the referenced-resource statement must name vpc/*, which is the resource every one of those five creates points at"
+  }
+
+  # When a create carries TagSpecifications, AWS authorises ec2:CreateTags as
+  # well as the create. There is no separate API call and nothing in a plan
+  # shows it; the create just returns AccessDenied. ec2:CreateAction confines
+  # the grant to tagging performed as part of one of these calls.
+  #
+  # Set equality on the CreateAction values rather than a mere presence check,
+  # and try() with an empty-set fallback so a deleted statement or a rekeyed
+  # condition fails with this message rather than an index error. The two
+  # Authorize actions are in the list because they create a taggable
+  # security-group-rule; if the provider tags it on the Authorize call, this is
+  # what keeps that call from being denied.
+  assert {
+    condition = toset(flatten([try([
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Condition.StringEquals["ec2:CreateAction"]
+      if try(s.Sid, "") == "EC2TagOnCreateProjectResources"
+      ][0], [])])) == toset([
+      "CreateVpc",
+      "CreateSubnet",
+      "CreateInternetGateway",
+      "CreateRouteTable",
+      "CreateVpcEndpoint",
+      "CreateSecurityGroup",
+      "CreateFlowLogs",
+      "CreateLaunchTemplate",
+      "AuthorizeSecurityGroupEgress",
+      "AuthorizeSecurityGroupIngress",
+    ])
+    error_message = "tagging during a create must be granted under ec2:CreateAction naming exactly these calls; without it every tagged create in modules/copy-runner is denied on ec2:CreateTags"
+  }
+
+  # The invariant that keeps the two lists from drifting: a ninth create action
+  # added to the create statement without being added to the CreateAction list
+  # would be denied the moment it carried a tag, which is always.
+  assert {
+    condition = length(setsubtract(
+      toset([
+        for a in flatten([[
+          for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+          s.Action if try(s.Sid, "") == "EC2CreateProjectTaggedResources"
+        ][0]]) : trimprefix(a, "ec2:")
+      ]),
+      toset(flatten([[
+        for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+        s.Condition.StringEquals["ec2:CreateAction"]
+        if try(s.Sid, "") == "EC2TagOnCreateProjectResources"
+      ][0]]))
+    )) == 0
+    error_message = "every action in the tag-on-create statement must also appear in the ec2:CreateAction list, or that create is denied on the ec2:CreateTags check AWS performs alongside it"
   }
 
   # CloudWatch Logs and SSM carry no tag condition on their MANAGE statements,
@@ -797,15 +929,22 @@ run "ec2_logs_and_ssm_are_bounded_by_project_tag_conditions" {
   # path. A wildcard reaching further would let CI read this account's own
   # parameters. The empty-account ARN form is the documented one for public
   # parameters and is the entry that actually has to be right.
+  #
+  # The length() clause is not padding: alltrue() over an empty list is TRUE,
+  # so a resource list that somehow came back empty would satisfy the endswith
+  # check vacuously. Both ARN forms must be present and both must be pinned.
   assert {
-    condition = alltrue([
+    condition = length(flatten([[
+      for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
+      s.Resource if try(s.Sid, "") == "SSMReadPublicAmiParameter"
+      ][0]])) == 2 && alltrue([
       for r in flatten([[
         for s in jsondecode(data.aws_iam_policy_document.ci_apply_permissions.json).Statement :
         s.Resource if try(s.Sid, "") == "SSMReadPublicAmiParameter"
       ][0]]) :
       endswith(r, ":parameter/aws/service/ami-amazon-linux-latest/*")
     ])
-    error_message = "the AMI parameter grant must stay pinned to the public /aws/service/ami-amazon-linux-latest path"
+    error_message = "the AMI parameter grant must name both ARN forms and stay pinned to the public /aws/service/ami-amazon-linux-latest path"
   }
 
   assert {

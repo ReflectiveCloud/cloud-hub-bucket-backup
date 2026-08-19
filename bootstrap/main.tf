@@ -435,13 +435,28 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     resources = ["*"]
   }
 
-  # Tag-on-create. Each of these eight accepts aws:RequestTag on the type it
-  # creates (checked individually), and the AWS provider sends the resource's
-  # tags in the create call's TagSpecification, so the condition sees them.
+  # A TAGGED EC2 CREATE NEEDS THREE STATEMENTS, NOT ONE. This is the first of
+  # them, and neither of the other two is optional -- with any one missing, the
+  # create is denied while the policy still reads as though it permits it.
   #
-  # This is the statement that stops CI creating anything it is not then
-  # allowed to touch: an untagged -- or differently tagged -- VPC cannot be
-  # created at all, so the mutate statement below can safely trust the tag.
+  #   1. THIS ONE authorises the resource BEING CREATED, keyed on
+  #      aws:RequestTag/Project. Each of these eight accepts aws:RequestTag on
+  #      the type it creates (checked one at a time), and the AWS provider sends
+  #      the resource's tags in the create call's TagSpecification, so the
+  #      condition has something to read. This is what stops CI creating
+  #      anything it is not then allowed to touch: an untagged -- or
+  #      differently tagged -- VPC cannot be created at all, which is what lets
+  #      the mutate statement trust the tag.
+  #   2. EC2CreateWithinProjectVpc authorises the resources these creates
+  #      REFERENCE but do not create -- the VPC a subnet goes into, for
+  #      instance. Those need ec2:ResourceTag, not aws:RequestTag.
+  #   3. EC2TagOnCreateProjectResources authorises the ec2:CreateTags check AWS
+  #      performs on top of the create whenever TagSpecifications are present.
+  #
+  # Splitting them is not stylistic. aws:RequestTag is available only for the
+  # resource the request is tagging, and ec2:ResourceTag only for resources
+  # that already exist, so no single statement can carry the right key for
+  # both halves of a create like CreateSubnet.
   statement {
     sid    = "EC2CreateProjectTaggedResources"
     effect = "Allow"
@@ -464,6 +479,114 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
     }
   }
 
+  # STATEMENT 2 OF 3: the resources a create REFERENCES rather than creates.
+  #
+  # ec2:CreateSubnet authorises against the subnet it is making AND the vpc it
+  # is making it in. Same for CreateRouteTable, CreateSecurityGroup,
+  # CreateVpcEndpoint and CreateFlowLogs. IAM requires every resource in the
+  # request to be authorised by something, so the VPC needs a grant of its own.
+  #
+  # It cannot live in the statement above. AWS's service authorization
+  # reference lists condition keys per (action, resource type) pair, and on all
+  # five of these actions the `vpc` entry offers only aws:ResourceTag and
+  # ec2:ResourceTag -- aws:RequestTag is listed only against the resource being
+  # created. Leaving vpc/* under the RequestTag condition therefore leaves the
+  # referenced VPC unauthorised, and only CreateVpc and CreateInternetGateway
+  # (which reference nothing) would have survived. This is the shape of AWS's
+  # own documented example, which splits the referenced VPC into a separate
+  # statement for exactly this reason.
+  #
+  # ec2:ResourceTag is the right key here and it does fire: the VPC exists by
+  # the time anything is created inside it, and it was tagged atomically by its
+  # own TagSpecification, so the tag is present on the very first subnet create
+  # of a fresh apply.
+  #
+  # route-table/* is included for CreateVpcEndpoint, which authorises against
+  # any route table named in the request. This module associates the endpoint
+  # separately, so no route table is named today -- it is here so that setting
+  # route_table_ids later does not produce a mid-apply AccessDenied. Endpoint
+  # creates can also reference subnets and security groups; add those if the
+  # endpoint ever gains those arguments, and note CreateFlowLogs would need
+  # subnet/* or network-interface/* if a flow log were ever attached to
+  # something narrower than the whole VPC.
+  statement {
+    sid    = "EC2CreateWithinProjectVpc"
+    effect = "Allow"
+    actions = [
+      "ec2:CreateSubnet",
+      "ec2:CreateRouteTable",
+      "ec2:CreateSecurityGroup",
+      "ec2:CreateVpcEndpoint",
+      "ec2:CreateFlowLogs",
+    ]
+    resources = [
+      "arn:aws:ec2:${var.aws_region}:${var.account_id}:vpc/*",
+      "arn:aws:ec2:${var.aws_region}:${var.account_id}:route-table/*",
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/Project"
+      values   = [local.project_tag]
+    }
+  }
+
+  # STATEMENT 3 OF 3: the ec2:CreateTags check that rides along with a tagged
+  # create.
+  #
+  # When a resource-creating EC2 call carries TagSpecifications, AWS performs an
+  # ADDITIONAL authorization against ec2:CreateTags, on top of authorising the
+  # create itself. No separate API call is made and nothing in a plan hints at
+  # it -- the create simply returns AccessDenied on ec2:CreateTags. Because
+  # every resource this module creates is tagged (it has to be; the conditions
+  # above require it), this affects every single one of them.
+  #
+  # ec2:CreateAction is the key AWS provides for precisely this case: it holds
+  # the name of the create the tagging is part of, so the grant permits tagging
+  # only as a side effect of one of these calls, never as a standalone
+  # ec2:CreateTags against an arbitrary resource. That is what preserves the
+  # property the mutate statement's comment argues for -- CI still cannot stamp
+  # this project's tag onto a resource it did not create -- while letting the
+  # creates through.
+  #
+  # No aws:RequestTag condition is added on top, deliberately. The tag VALUE is
+  # already enforced on the same request by EC2CreateProjectTaggedResources: a
+  # create carrying the wrong Project tag fails there regardless of what this
+  # statement permits. A second condition would add another key that has to be
+  # populated exactly as expected for the apply to work, and buy no additional
+  # bound.
+  #
+  # AuthorizeSecurityGroupEgress and ...Ingress are in the CreateAction list
+  # because they create a taggable security-group-rule, and the AWS provider
+  # sends tags for it. Whether it does so via TagSpecifications on the Authorize
+  # call could not be confirmed without an apply -- but if it does, this is the
+  # grant that keeps it from being denied, and if it does not, the condition
+  # simply never matches and nothing is widened. That closes the residual risk
+  # flagged in the round-2 report.
+  statement {
+    sid       = "EC2TagOnCreateProjectResources"
+    effect    = "Allow"
+    actions   = ["ec2:CreateTags"]
+    resources = concat(local.ec2_project_resources, [local.ec2_security_group_rules])
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:CreateAction"
+      values = [
+        "CreateVpc",
+        "CreateSubnet",
+        "CreateInternetGateway",
+        "CreateRouteTable",
+        "CreateVpcEndpoint",
+        "CreateSecurityGroup",
+        "CreateFlowLogs",
+        "CreateLaunchTemplate",
+        "AuthorizeSecurityGroupEgress",
+        "AuthorizeSecurityGroupIngress",
+      ]
+    }
+  }
+
   # Tag-on-mutate. ec2:ResourceTag/Project reads the tag already on the
   # resource, so this reaches only what the statement above was allowed to
   # create. Confirmed per action that EVERY resource type each one authorises
@@ -473,16 +596,24 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # the subnet; ec2:ModifyVpcEndpoint against the endpoint AND the route
   # table). All of those carry the tag, so the condition fires and passes.
   #
-  # ec2:CreateTags and ec2:DeleteTags are here rather than in the create
-  # statement above, and that placement is load-bearing. Conditioning them on
-  # aws:RequestTag instead would let CI stamp Project=cloud-hub-backup onto any
-  # EC2 resource in the account -- another team's VPC included -- and every
-  # mutation in this statement would then apply to it. Keyed on
-  # ec2:ResourceTag they can only retag something already ours. The cost of
-  # that choice, accepted: a tag-only edit that does not itself include the
-  # Project tag still works (the resource has it), but a resource that somehow
-  # exists WITHOUT the tag can never be brought into scope by CI. That is the
-  # right direction to fail in.
+  # ec2:CreateTags and ec2:DeleteTags appear here, keyed on ec2:ResourceTag,
+  # and that placement is load-bearing: conditioned on aws:RequestTag instead
+  # they would let CI stamp Project=cloud-hub-backup onto any EC2 resource in
+  # the account -- another team's VPC included -- and every mutation in this
+  # statement would then apply to it. Keyed on ec2:ResourceTag they can only
+  # retag something already ours. The cost of that choice, accepted: a tag-only
+  # edit that does not itself include the Project tag still works (the resource
+  # has it), but a resource that somehow exists WITHOUT the tag can never be
+  # brought into scope by CI. That is the right direction to fail in.
+  #
+  # This statement covers ec2:CreateTags on an EXISTING resource only. Tagging
+  # that happens as part of a create is a different authorization with a
+  # different key, and it has its own statement --
+  # EC2TagOnCreateProjectResources above, keyed on ec2:CreateAction. An earlier
+  # revision granted CreateTags only here and that was wrong in a way no test
+  # could see: at create time ec2:ResourceTag is unpopulated, so the condition
+  # was false and every tagged create in the module would have been denied. The
+  # reasoning above about the escalation risk was right; the mechanism was not.
   #
   # ec2:RevokeSecurityGroupEgress is needed on the FIRST apply, not only on
   # teardown: the provider deletes the default allow-all egress rule that AWS
@@ -553,9 +684,12 @@ data "aws_iam_policy_document" "ci_apply_permissions" {
   # above bounds. So the reach of this statement is: create a rule on a
   # security group that already carries Project=cloud-hub-backup. It cannot
   # touch a rule on any other security group in the account. What it does NOT
-  # include is deliberate too -- ec2:CreateTags and ec2:DeleteTags on a rule
-  # stay in the tag-conditioned statement above, so CI cannot rewrite tags on
-  # other people's security-group rules.
+  # include is deliberate too -- unconditioned ec2:CreateTags and
+  # ec2:DeleteTags on a rule, which would let CI rewrite tags on other people's
+  # security-group rules. Tagging a rule is covered twice over instead, both
+  # times bounded: as part of the Authorize call by
+  # EC2TagOnCreateProjectResources (keyed on ec2:CreateAction), and afterwards
+  # by the mutate statement (keyed on ec2:ResourceTag).
   statement {
     sid    = "EC2AuthorizeRuleOnProjectSecurityGroup"
     effect = "Allow"
