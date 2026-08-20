@@ -387,6 +387,130 @@ wrong:
 Delete the alarm along with the instance — it is scoped to one instance ID and
 becomes dead weight the moment that ID is gone.
 
+## Errors you should expect, and a check that lies
+
+**Thousands of `failed to find object after copy` errors are normal here.**
+They look like data loss and they are not. Measured on the 2026-08 run of
+`reflective-persistent-prod`, 841 of 74,358 objects logged:
+
+```
+ERROR : <key>: Failed to copy: multi-thread copy: failed to find object
+after copy: operation error S3: HeadObject, ... StatusCode: 403
+```
+
+Every one of those objects was in the archive afterwards at the correct
+size. rclone takes a multi-thread path for files above
+`--multi-thread-cutoff` (256 MiB by default) and, once the bytes are
+written, re-opens the object to build its result metadata. That lookup is a
+`HeadObject`, and `--s3-no-head` does not suppress it -- that flag only
+covers the HEAD after a normal single-stream PUT. The runner cannot read the
+archive back by design, so the lookup 403s *after* a successful write.
+
+Expect roughly one per object over 256 MiB. On
+`reflective-persistent-prod-large`, whose mean object is 1.77 GB, expect one
+for nearly all 25,876.
+
+> **Do not "fix" this by granting the runner `s3:GetObject` on the archive.**
+> That dismantles the read-blind posture that the IAM policy and the module
+> tests both exist to enforce. See the standing comment above `--s3-no-head`
+> in `scripts/copy_driver.py`.
+
+The run can still exit 0, because rclone's retry pass re-lists the
+destination and `--size-only` skips what is already there. Do not read that
+exit code as proof of a clean run in either direction. Verify with the S3
+API instead, below.
+
+**`rclone check` reports false failures here. Do not use it as the gate.**
+Some source keys contain an empty path segment -- a double slash, `a//b`.
+There are six in `reflective-persistent-prod`. They copy correctly, but
+rclone cannot address them at the destination through its directory listing,
+so `rclone check --one-way --size-only` reports `file not in S3 bucket` and
+exits 1 for objects that are demonstrably present. The same blind spot makes
+every run re-upload those six, and under COMPLIANCE lock each duplicate
+version is undeletable for 180 days.
+
+### Interim completeness check
+
+Full verification and retention belong to a later plan. Until that lands,
+this is the check that actually works: it compares source and archive
+through the S3 API, which sees every key including the ones rclone cannot.
+Run it **on the runner, before you terminate it**, while the source
+credentials are still valid.
+
+Write this locally, then hand it to the runner. It reads the source with the
+same 2i2c credentials the driver fetches and the archive with the instance
+role, so no credential leaves the instance.
+
+```python
+# verify.py -- compare source and archive through the S3 API
+import sys, subprocess, os, json
+sys.path.insert(0, "/opt/cloud-hub-backup")
+from copy_driver import fetch_source_credentials
+
+SRC, MONTH = sys.argv[1], sys.argv[2]
+ARCHIVE = "reflective-cloud-hub-archive"
+PREFIX = f"snapshots/{MONTH}/{SRC}/"
+
+def listing(bucket, prefix=None, env=None):
+    cmd = ["aws", "s3api", "list-objects-v2", "--bucket", bucket,
+           "--region", "us-west-2", "--output", "json",
+           "--query", "Contents[].{K:Key,S:Size}"]
+    if prefix:
+        cmd += ["--prefix", prefix]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    r.check_returncode()
+    return {o["K"]: o["S"] for o in (json.loads(r.stdout) or [])}
+
+c = fetch_source_credentials("cloud-hub-backup/source-credentials", "us-west-2")
+env = dict(os.environ)
+env.update({"AWS_ACCESS_KEY_ID": c["aws_access_key_id"],
+            "AWS_SECRET_ACCESS_KEY": c["aws_secret_access_key"],
+            "AWS_SESSION_TOKEN": c["aws_session_token"]})
+
+src = listing(SRC, env=env)
+dst = {k[len(PREFIX):]: v for k, v in listing(ARCHIVE, PREFIX).items()}
+
+print(f"source : {len(src):,} objects  {sum(src.values()):,} bytes")
+print(f"archive: {len(dst):,} objects  {sum(dst.values()):,} bytes")
+missing = sorted(set(src) - set(dst))
+extra = sorted(set(dst) - set(src))
+bad = sorted(k for k in set(src) & set(dst) if src[k] != dst[k])
+print(f"missing from archive : {len(missing)}")
+print(f"unexpected in archive: {len(extra)}")
+print(f"size mismatches      : {len(bad)}")
+for label, items in (("MISSING", missing), ("EXTRA", extra), ("MISMATCH", bad)):
+    for k in items[:20]:
+        print(f"  {label}: {k}")
+sys.exit(1 if (missing or extra or bad) else 0)
+```
+
+Send it, substituting the instance id, source bucket and month:
+
+```bash
+python3 - <<'WRAP' > /tmp/params.json
+import json, pathlib
+body = pathlib.Path("verify.py").read_text()
+print(json.dumps({"commands": [
+    "set -euo pipefail",
+    "cat > /tmp/verify.py <<'VERIFY_PY'\n" + body + "\nVERIFY_PY",
+    "python3 /tmp/verify.py <source-bucket> <snapshot-month>",
+]}))
+WRAP
+
+aws ssm send-command --document-name AWS-RunShellScript \
+  --instance-ids "<instance-id>" --region us-west-2 --timeout-seconds 3600 \
+  --parameters file:///tmp/params.json --query Command.CommandId --output text
+```
+
+A clean result is `missing`, `unexpected` and `size mismatches` all zero,
+with the two totals identical.
+
+All three matched for the 2026-08 run of `reflective-persistent-prod`:
+74,358 objects and 1,761,810,629,750 bytes on both sides, identical key sets
+including the six double-slash keys. Counts and bytes alone are not enough --
+compare the key sets too, or six objects landing at collapsed keys would
+still add up.
+
 ## When it finishes
 
 Terminate the runner — it costs about $0.86/hour and has nothing left to do:
