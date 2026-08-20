@@ -51,19 +51,14 @@ resource "aws_launch_template" "runner" {
     }
   }
 
-  # Neither rclone nor boto3 has an AL2023 dnf package -- checked against
-  # AWS's own AL2023 docs and its package-request tracker, not assumed:
-  #   * rclone: not in AL2023's base repos or its curated Extras/SPAL set.
-  #     EPEL is NOT officially supported on AL2023 (`dnf install epel-release`
-  #     fails there; that route only works on AL2), so `dnf install rclone`
-  #     has no repo to resolve against.
-  #   * boto3: tracked as an open, unfulfilled package request against
-  #     amazonlinux/amazon-linux-2023 (issue #322) -- there is no dnf package
-  #     to install, on any AL2023 release. pip3, from python3-pip, is the
-  #     only route.
-  # Neither claim was verified against a live instance -- this project has no
-  # AWS credentials available and tofu apply is out of scope for this plan --
-  # so this is documented research, not an observed dnf/pip run.
+  # rclone has no AL2023 dnf package -- checked against AWS's own AL2023
+  # docs and its package-request tracker, not assumed: it is not in AL2023's
+  # base repos or its curated Extras/SPAL set, and EPEL is NOT officially
+  # supported on AL2023 (`dnf install epel-release` fails there; that route
+  # only works on AL2), so `dnf install rclone` has no repo to resolve
+  # against. That claim was not verified against a live instance -- this
+  # project has no AWS credentials available and tofu apply is out of scope
+  # for this plan -- so this is documented research, not an observed dnf run.
   #
   # rclone is NOT installed via `curl | bash` (an earlier revision of this
   # file did that). Piping a live URL into a root shell at every boot trades
@@ -88,26 +83,29 @@ resource "aws_launch_template" "runner" {
   # re-derived by downloading rclone-v1.75.0-linux-arm64.zip and running
   # `shasum -a 256` on it locally -- both matched.
   #
-  # boto3 is pinned too, to the latest release on PyPI at the time this was
-  # written (1.43.74, from PyPI's JSON API). Lower stakes than rclone -- PyPI
-  # serves over TLS and will not let a version number be re-uploaded with
-  # different content, unlike a mutable install-script URL -- so no
-  # additional hash pin was added for it. But an unpinned `pip3 install
-  # boto3` would still let the exact code that runs drift on every future
-  # boot for no reason, which is the same reproducibility this project
-  # already spends effort on elsewhere (see ssm.tf's file() embedding). The
-  # fix costs one version string.
+  # There is no boto3 install here, on purpose. The first real run of this
+  # system failed at boot on exactly that line: it pinned boto3==1.43.74,
+  # which needs a newer Python than AL2023's system python3 (measured on the
+  # instance at 3.9.25) can satisfy -- the highest version installable there
+  # is 1.42.97. AWS CLI v2 is preinstalled on this AMI (also measured on the
+  # instance, at /usr/bin/aws, v2.33.15), and scripts/copy_driver.py now
+  # shells out to it for the one Secrets Manager call this runner makes.
+  # That drops the pip install, the version pin that would rot against a
+  # moving platform floor, a network fetch at every boot, and a
+  # supply-chain dependency -- not just a version bump to patch this one
+  # mismatch. python3-pip is dropped from the dnf line below for the same
+  # reason: nothing on this box is pip-installed anymore.
   #
   # unzip is added to the dnf line explicitly, not left to chance: rclone's
-  # archive needs it and there is no confirmation AL2023's base AMI ships it.
-  # Under `set -euo pipefail`, a missing unzip fails exactly as silently as
-  # the missing boto3 this round started from -- pinning the release is what
-  # makes this dependency visible at all, instead of hidden inside a script
-  # this file does not control.
+  # archive needs it, and the instance log from the boto3 failure above
+  # showed unzip already present -- but treating "it happened to be there"
+  # as reliable is the exact assumption that caused that failure. An
+  # explicit install is a no-op when a package is already satisfied, so it
+  # costs nothing to keep here even though this AMI apparently ships it.
   user_data = base64encode(<<-EOT
     #!/bin/bash
     set -euo pipefail
-    dnf install -y python3-pip unzip
+    dnf install -y unzip
 
     RCLONE_VERSION=v1.75.0
     RCLONE_ZIP=rclone-$RCLONE_VERSION-linux-arm64.zip
@@ -119,8 +117,6 @@ resource "aws_launch_template" "runner" {
     unzip -q "$RCLONE_ZIP"
     install -m 755 "rclone-$RCLONE_VERSION-linux-arm64/rclone" /usr/local/bin/rclone
     rm -rf "$RCLONE_ZIP" "rclone-$RCLONE_VERSION-linux-arm64"
-
-    pip3 install boto3==1.43.74
 
     mkdir -p /opt/cloud-hub-backup
   EOT

@@ -105,12 +105,51 @@ def rclone_argv(
 
 
 def fetch_source_credentials(secret_name, region):
-    """Read the 2i2c credentials the operator wrote out-of-band."""
-    import boto3
+    """Read the 2i2c credentials the operator wrote out-of-band.
 
-    client = boto3.client("secretsmanager", region_name=region)
-    payload = client.get_secret_value(SecretId=secret_name)["SecretString"]
-    return json.loads(payload)
+    Shells out to `aws secretsmanager get-secret-value` instead of
+    importing boto3. AL2023's system python3 is 3.9, which no boto3 1.43.x
+    release supports -- the highest version that actually installs there is
+    1.42.97 -- so pinning a boto3 version here would need constant
+    babysitting against a moving platform floor. The AWS CLI v2 binary is
+    preinstalled on the runner AMI (verified on a live instance boot log),
+    so this adds no pip install, no network fetch at boot, and no
+    supply-chain dependency at all.
+
+    The secret name and region reach the CLI only as their own --secret-id
+    / --region argv entries, never interpolated into a string -- this never
+    runs with shell=True. Only the secret VALUE comes back, read from
+    stdout via --query SecretString --output text, so it never appears in
+    argv or in a command line visible to `ps`.
+
+    A non-zero exit is turned into a plain RuntimeError built from stderr
+    (which the CLI uses for its own error text, never for echoing the
+    secret value) before stdout is touched. Skipping that check and letting
+    a failed call fall straight into json.loads would trade a clear "the
+    CLI failed, here is why" for an opaque JSONDecodeError on empty stdout
+    several frames away from the actual cause.
+    """
+    cmd = [
+        "aws",
+        "secretsmanager",
+        "get-secret-value",
+        "--secret-id",
+        secret_name,
+        "--region",
+        region,
+        "--query",
+        "SecretString",
+        "--output",
+        "text",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "aws secretsmanager get-secret-value failed for secret "
+            f"{secret_name!r} in region {region!r} (exit {result.returncode}): "
+            f"{result.stderr.strip()}"
+        )
+    return json.loads(result.stdout)
 
 
 def main(argv=None):
