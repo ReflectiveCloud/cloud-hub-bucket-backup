@@ -93,6 +93,56 @@ def rclone_argv(
         # CompleteMultipartUpload response, so a corrupted multipart upload is
         # still caught. Only the single-part re-read goes away.
         "--s3-no-head",
+        # A SECOND, DIFFERENT HeadObject on a DIFFERENT code path. The flag
+        # above only covers the HEAD after a single-stream PUT; it cannot
+        # touch this one. Verified against the v1.75.0 tree: opt.NoHead is
+        # read at exactly one site in the 5,417-line s3 backend --
+        # backend/s3/s3.go:5127, inside Object.Update, which the multi-thread
+        # path never enters.
+        #
+        # For any object at or above --multi-thread-cutoff (256 MiB by
+        # default) fs/operations/copy.go takes the multi-thread branch, and
+        # after the upload has fully committed --
+        # fs/operations/multithread.go:248 literally sets
+        # `uploadedOK = true // file is definitely uploaded OK` -- line 250
+        # calls an unguarded `f.NewObject(ctx, remote)` to build the object it
+        # hands to the verify step. On s3 that resolves to HeadObject, which
+        # authorises as s3:GetObject, which this role deliberately lacks. The
+        # bytes are already durable; the copy is reported failed anyway:
+        #   "multi-thread copy: failed to find object after copy: ...
+        #    HeadObject ... StatusCode: 403"
+        #
+        # Measured on the 2026-08 run before this flag existed: 841 of 74,358
+        # objects logged it, and all 841 were verified present at the correct
+        # size afterwards. The run still exited 0, but only because the retry
+        # pass re-listed the destination and --size-only skipped them -- an
+        # accident of the retry default, not a designed property. The real
+        # cost is that hundreds of false failures make a true one invisible.
+        #
+        # 0 trips the FIRST gate in doMultiThreadCopy
+        # (fs/operations/multithread.go:29-32, `if ci.MultiThreadStreams <= 1
+        # { return false }`, before any size or backend logic), so every
+        # object routes through Put -> Update where --s3-no-head is honoured.
+        # Upstream's own multithread_test.go asserts 0 and 1 disable and 2
+        # enables. Multipart integrity is NOT lost: the composite ETag check
+        # at s3.go:5152 still runs against the CompleteMultipartUpload
+        # response.
+        #
+        # DO NOT substitute --s3-no-head-object. It is the only flag that
+        # gates the HEAD at s3.go:2101, but it returns an object whose
+        # metadata was never read, so Object.Size() is 0 (s3.go, `return
+        # o.bytes`, no lazy read). copy.go's verify then compares src size
+        # against 0, fails with "corrupted on transfer: sizes differ", and
+        # calls removeFailedCopy -- a DeleteObject against the good archive
+        # object it just wrote. Today that delete 403s harmlessly, but it
+        # turns cosmetic errors into hard failures now and becomes
+        # destructive the day this role gains s3:DeleteObject.
+        #
+        # This is permanent configuration, not a workaround pending an
+        # upgrade: the defect is unchanged on rclone master, and upstream
+        # issue rclone/rclone#8925 is open with no fix.
+        "--multi-thread-streams",
+        "0",
         "--transfers",
         str(transfers),
         "--checkers",

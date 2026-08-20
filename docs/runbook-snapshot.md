@@ -389,9 +389,16 @@ becomes dead weight the moment that ID is gone.
 
 ## Errors you should expect, and a check that lies
 
-**Thousands of `failed to find object after copy` errors are normal here.**
-They look like data loss and they are not. Measured on the 2026-08 run of
-`reflective-persistent-prod`, 841 of 74,358 objects logged:
+> **Fixed for runs after the 2026-08 snapshot.** `--multi-thread-streams 0`
+> now routes every object through the single-stream path, where
+> `--s3-no-head` is honoured. The rest of this section describes what the
+> 2026-08 run produced and why, and stays here because the same errors
+> reappear the moment anyone removes that flag. It also records the one fix
+> that must never be used -- see the `--s3-no-head-object` warning below.
+
+**Thousands of `failed to find object after copy` errors were normal before
+that flag.** They look like data loss and they are not. Measured on the
+2026-08 run of `reflective-persistent-prod`, 841 of 74,358 objects logged:
 
 ```
 ERROR : <key>: Failed to copy: multi-thread copy: failed to find object
@@ -414,6 +421,39 @@ for nearly all 25,876.
 > That dismantles the read-blind posture that the IAM policy and the module
 > tests both exist to enforce. See the standing comment above `--s3-no-head`
 > in `scripts/copy_driver.py`.
+
+> **Do not "fix" it with `--s3-no-head-object` either.** That flag does gate
+> this particular HEAD, but it returns an object whose metadata was never
+> read, so `Size()` is `0`. rclone's verify step then compares the source
+> size against `0`, fails with `corrupted on transfer: sizes differ`, and
+> calls `removeFailedCopy` -- a `DeleteObject` against the archive object it
+> just wrote correctly. Today that delete is refused, so the only damage is
+> turning cosmetic errors into hard failures. It becomes destructive the day
+> the runner role gains `s3:DeleteObject`.
+
+### The runner must keep `s3:ListBucket` on the archive
+
+It is needed for `--size-only` resume, but it is also load-bearing for a
+second, non-obvious reason: it is the only thing preventing every run from
+aborting before it moves a byte.
+
+At startup rclone probes whether the destination path is an existing file
+(`backend/s3/s3.go:1949`) with a `HeadObject` on the snapshot prefix itself.
+S3 answers that probe differently depending on this one grant:
+
+- **with `s3:ListBucket`** a missing key returns **404**, which rclone maps
+  to `fs.ErrorObjectNotFound`, restores the root and continues normally
+- **without it** the same probe returns **403**, which rclone cannot
+  interpret, so it falls through to a listing; an empty prefix then yields
+  `fs.ErrorIsFile` and the run dies with `Source doesn't exist or is a
+  directory and destination is a file`
+
+Confirmed from the runner role: a nonexistent archive key returns 404, an
+existing one returns 403. So the first snapshot into any new month works only
+because that grant is present. If you ever narrow it, runs will fail at
+startup with a message that points at the destination path rather than at the
+permission, and `--multi-thread-streams 0` will not save you -- that flag
+governs per-object copies, not Fs construction.
 
 The run can still exit 0, because rclone's retry pass re-lists the
 destination and `--size-only` skips what is already there. Do not read that

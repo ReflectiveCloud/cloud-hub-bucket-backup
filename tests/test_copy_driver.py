@@ -122,6 +122,38 @@ def test_argv_disables_the_post_upload_head_request():
     assert "--s3-no-head" in rclone_argv("s", "a", "2026-08", "/tmp/c")
 
 
+def test_argv_disables_multi_thread_copy():
+    """The companion to --s3-no-head, for the path that flag cannot reach.
+
+    Objects at or above --multi-thread-cutoff (256 MiB default) are copied by
+    fs/operations/multithread.go, which calls f.NewObject() at line 250 --
+    AFTER line 248 has already marked the upload durable -- to build the
+    object it hands to verify. On s3 that is a HeadObject, authorised as
+    s3:GetObject, which the runner role does not have. --s3-no-head does not
+    and cannot suppress it: opt.NoHead is read at exactly one place in the s3
+    backend, inside Object.Update, and the multi-thread path never enters
+    Update.
+
+    0 trips the first gate in doMultiThreadCopy (`if ci.MultiThreadStreams
+    <= 1 { return false }`), routing every object through Put -> Update.
+
+    Measured before this flag existed: 841 of 74,358 objects failed this way
+    while landing intact. The run exited 0 only because the retry pass
+    re-listed and --size-only skipped them.
+
+    Do NOT satisfy this by switching to --s3-no-head-object: that silences
+    the HEAD but yields Size() == 0, so verify fails "sizes differ" and
+    rclone then attempts DeleteObject on correctly written archive data.
+    """
+    argv = rclone_argv("s", "a", "2026-08", "/tmp/c")
+    assert "--multi-thread-streams" in argv
+    assert argv[argv.index("--multi-thread-streams") + 1] == "0"
+    assert "--s3-no-head-object" not in argv, (
+        "--s3-no-head-object makes rclone attempt to delete good archive "
+        "objects; disable the multi-thread path instead"
+    )
+
+
 def test_argv_never_deletes_at_the_destination():
     """`rclone copy` never deletes; `rclone sync` does. Using sync here could
     remove a prior snapshot. Guard against anyone 'improving' it."""
