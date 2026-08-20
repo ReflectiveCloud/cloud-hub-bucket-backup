@@ -188,24 +188,40 @@ aws ssm describe-instance-information \
 ```
 
 Once it's `Online`, send the copy — you do **not** need to separately wait for
-rclone and boto3 to finish installing. The command document's first step
+rclone to finish installing. The command document's first step
 blocks on `cloud-init status --wait` and only proceeds once the instance's
 boot script has reached a final state, so a command sent the moment the
 instance registers just waits in place until setup completes. If setup
 *failed*, that same first step fails loudly with:
 
 ```
-REFUSING TO RUN: cloud-init did not finish provisioning this instance
-successfully -- rclone and/or boto3 may not be installed yet. Check
-cloud-init status and retry once it reports done.
+REFUSING TO RUN: cloud-init has not finished provisioning this instance
+successfully, so rclone may be missing. Run `cloud-init status --long`: if it
+says running, wait and re-send. If it says error, this instance is broken --
+read /var/log/cloud-init-output.log, terminate it, and launch a fresh one
+rather than retrying.
 ```
 
-That message means something broke during boot (check `/var/log/cloud-init-output.log`
-on the instance via SSM Session Manager) — it does not mean you sent the
-command too early. Sending early relative to SSM registration (the poll
-above) and sending early relative to boot completion (handled by the
-document itself) are two different failure modes; only the first one is
+**Read `cloud-init status --long` before you do anything else, because the two
+outcomes need opposite responses.** `status: running` means boot is still in
+progress and re-sending will work. `status: error` means boot *failed* — the
+instance will never become ready, and re-sending just reproduces the same
+refusal. Read `/var/log/cloud-init-output.log`, terminate the instance, fix
+whatever it shows, and launch a fresh one.
+
+Either way this is not you sending too early. Sending early relative to SSM
+registration (the poll above) and sending early relative to boot completion
+(handled by the document itself) are different things, and only the first is
 yours to avoid.
+
+If you have no Session Manager plugin installed, you can read the log without
+one:
+
+```bash
+aws ssm send-command --document-name AWS-RunShellScript --instance-ids "<instance-id>" --region us-west-2 --parameters 'commands=["cloud-init status --long","tail -n 60 /var/log/cloud-init-output.log"]' --query 'Command.CommandId' --output text
+```
+
+then pass that command id to `aws ssm get-command-invocation` as above.
 
 Send the copy for each source bucket. Run them one at a time unless you have
 deliberately sized the instance for both — this repo backs up

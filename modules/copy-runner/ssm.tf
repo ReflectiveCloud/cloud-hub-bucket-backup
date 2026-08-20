@@ -79,7 +79,7 @@ resource "aws_ssm_document" "snapshot" {
           # is what fails this step, loudly, with a message that names the
           # real cause -- rather than the copy dying later on a missing
           # import with no obvious connection to boot timing.
-          "cloud-init status --wait || { echo 'REFUSING TO RUN: cloud-init did not finish provisioning this instance successfully -- rclone and/or boto3 may not be installed yet. Check cloud-init status and retry once it reports done.' >&2; exit 1; }",
+          "cloud-init status --wait || { echo 'REFUSING TO RUN: cloud-init has not finished provisioning this instance successfully, so rclone may be missing. Run `cloud-init status --long`: if it says running, wait and re-send. If it says error, this instance is broken -- read /var/log/cloud-init-output.log, terminate it, and launch a fresh one rather than retrying.' >&2; exit 1; }",
           "mkdir -p /opt/cloud-hub-backup",
           # The scripts are embedded from the repo at plan time rather than
           # fetched from S3, so the code pytest tests is exactly the code that
