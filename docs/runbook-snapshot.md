@@ -39,11 +39,41 @@ SSM document; **using** them is an administrator action. If something here
 returns `AccessDenied`, check which identity you are holding before you change
 any policy.
 
-1. **Get fresh credentials from 2i2c.** Ask for all three parts — access key
-   id, secret access key, **and session token**. Temporary credentials are
-   useless without the token, and it is the part people forget to paste. Ask
-   how long the session lasts; the source infrastructure sets a 12-hour
-   ceiling, but the issuer may grant less.
+1. **Mint fresh source credentials**, from a terminal on the 2i2c **`prod`**
+   hub. Not staging and not workshop: `max_session_duration` is 43200 seconds
+   only on `prod` (`terraform/aws/projects/reflective.tfvars` in the
+   `infrastructure` repo). The other hubs fall back to AWS's 3600-second
+   default, which strands a multi-hour copy an hour in.
+
+   The pod already carries an IRSA identity, so you assume the role directly
+   rather than asking anyone to issue keys. Check the identity first:
+
+   ```bash
+   echo "$AWS_ROLE_ARN"
+   ```
+
+   That should end in `:role/reflective-prod`. If it names a different hub,
+   stop — you will get one hour, not twelve.
+
+   ```bash
+   aws sts assume-role-with-web-identity --role-arn "$AWS_ROLE_ARN" --role-session-name "snapshot-$(date +%Y%m%d)" --web-identity-token "$(cat "$AWS_WEB_IDENTITY_TOKEN_FILE")" --duration-seconds 43200 --query 'Credentials.{aws_access_key_id:AccessKeyId,aws_secret_access_key:SecretAccessKey,aws_session_token:SessionToken,expires:Expiration}' --output json
+   ```
+
+   This prints exactly the keys step 2 needs, in the shape it needs them, so
+   nothing is reassembled by hand — which is where a forgotten session token
+   usually comes from. Read `expires` before you go on: if it is an hour out
+   rather than twelve, you are on the wrong hub. The copy driver ignores that
+   field, so it is harmless to leave in, and it means the stored secret
+   records its own expiry.
+
+   > **Do not use `aws sts assume-role` here.** From inside a session that is
+   > already assumed, that is *role chaining*, which AWS caps at **one hour**
+   > no matter what `max_session_duration` says. You get perfectly valid
+   > credentials that expire eleven hours early, mid-copy, with nothing in the
+   > error explaining why. `assume-role-with-web-identity` is a fresh
+   > assumption from a federated identity, so the 12-hour ceiling applies.
+   > `aws sts get-session-token` is also wrong — that is for IAM users holding
+   > long-term keys, which IRSA does not give you.
 
 2. **Write them into Secrets Manager.** They never pass through OpenTofu, so
    this is out-of-band and deliberate.
